@@ -9,6 +9,10 @@ public protocol CredentialStore: Sendable {
     func removePassword(forKey key: String) throws
 }
 
+protocol InsertIfMissingCredentialStore {
+    func insertPasswordIfMissing(_ password: String, forKey key: String) throws
+}
+
 /// 仅用于测试：内存字典，不接触系统 Keychain。
 public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
     private var storage: [String: String] = [:]
@@ -36,7 +40,7 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 }
 
 /// 基于 macOS Keychain 的 generic password 实现。
-public struct KeychainCredentialStore: CredentialStore {
+public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentialStore {
     private let service: String
     private let deviceOnly: Bool
 

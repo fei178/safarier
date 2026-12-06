@@ -21,6 +21,23 @@ final class MachineLicenseTests: XCTestCase {
         XCTAssertTrue(try nextLaunch.isAuthorized())
     }
 
+    func testFileCredentialStorePreservesDeviceLicenseWithoutKeychain() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let issuer = try signingKey(seed: 0x56)
+        let store = FileCredentialStore(fileURL: directory.appendingPathComponent("license/credentials.json"))
+        let license = MachineLicense(credentials: store, issuerPublicKey: issuer.publicKey.rawRepresentation)
+        let request = try license.deviceRequestCode()
+        try license.activate(with: issuedLicense(for: request, signingKey: issuer))
+
+        let nextLaunch = MachineLicense(credentials: FileCredentialStore(
+            fileURL: directory.appendingPathComponent("license/credentials.json")
+        ),
+                                        issuerPublicKey: issuer.publicKey.rawRepresentation)
+        XCTAssertEqual(try nextLaunch.deviceRequestCode(), request)
+        XCTAssertTrue(try nextLaunch.isAuthorized())
+    }
+
     func testLicenseCannotBeMovedToAnotherDevice() throws {
         let issuer = try signingKey(seed: 0x72)
         let original = MachineLicense(credentials: InMemoryCredentialStore(), issuerPublicKey: issuer.publicKey.rawRepresentation)

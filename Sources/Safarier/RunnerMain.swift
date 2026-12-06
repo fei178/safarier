@@ -65,6 +65,11 @@ enum RunnerMain {
                     FileHandle.standardError.write(Data("[proxy] local-direct interface=\(target.interfaceName) dns=\(activeDNS)\n".utf8))
                 }
 
+            case .privateProxy(let privateProxy):
+                proxy = privateProxy.settings(for: profile.id)
+                outbound = ["kind": "privateProxy", "name": privateProxy.host]
+                outboundDescription = L10n.text("环境代理（%@ %@:%lld）", privateProxy.kind.rawValue, privateProxy.host, privateProxy.port)
+
             case .proxy(let proxyID):
                 proxy = try workspace.proxies.record(id: proxyID)
                 if let saved = proxy {
@@ -123,7 +128,7 @@ enum RunnerMain {
             var resolvedGeo: ProxyGeoResult?
             if profile.followProxyLanguages || profile.followProxyTimeZone {
                 // 重新启动过的 Runner 直接使用上一次的解析结果，用完清掉环境变量，不再传给子进程。
-                let resolved = resolveFollowProxy(proxy: proxy, nodeHint: nodeHint)
+                let resolved = resolveFollowProxy(profile: profile, proxy: proxy, nodeHint: nodeHint)
                 resolvedGeo = resolved
                 for key in ProcessInfo.processInfo.environment.keys where key.hasPrefix("SAFARIER_GEO_") { unsetenv(key) }
                 if let resolved {
@@ -189,12 +194,13 @@ enum RunnerMain {
     }
 
     /// 跟随代理：重新启动过的 Runner 直接用带过来的结果；否则经代理探测出口国家（失败时按节点名推断）。
-    private static func resolveFollowProxy(proxy: ProxySettings?, nodeHint: String?) -> ProxyGeoResult? {
+    private static func resolveFollowProxy(profile: Profile, proxy: ProxySettings?, nodeHint: String?) -> ProxyGeoResult? {
         let environment = ProcessInfo.processInfo.environment
         if let carried = ProxyGeoResult(relaunchedFrom: environment) { return carried }
         let password = proxy.flatMap { proxy -> String? in
             guard proxy.username?.isEmpty == false else { return nil }
-            return try? KeychainCredentialStore().password(forKey: proxy.credentialKey)
+            let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
+            return try? KeychainCredentialStore().password(forKey: key)
         }
         let resolved = ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nodeHint)
         if let resolved {

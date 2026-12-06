@@ -1,4 +1,5 @@
 import AppKit
+import Security
 import SwiftUI
 import SafarierCore
 
@@ -11,6 +12,19 @@ enum ManagerGUI {
     static func start() -> Never {
         // 保存的界面语言要在建窗口前套用：没按它启动过就带 -AppleLanguages 重启自己。
         UILanguage.applyAtLaunch()
+        do {
+            let license = try MachineLicense()
+            if try !license.isAuthorized(), !LicenseActivationWindow.present(license: license) {
+                exit(1)
+            }
+        } catch {
+            if case CredentialStoreError.keychain(errSecMissingEntitlement) = error {
+                LicenseActivationWindow.showError(L10n.text("此应用的签名缺少访问授权钥匙串的权限。请使用带有钥匙串访问权限的签名重新打包。"))
+            } else {
+                LicenseActivationWindow.showError(L10n.text("无法验证本机授权：%@", String(describing: error)))
+            }
+            exit(1)
+        }
         let workspace: SafarierWorkspace
         do {
             workspace = try SafarierWorkspace.default()
@@ -24,7 +38,6 @@ enum ManagerGUI {
         }) else {
             exit(0)
         }
-        _ = try? AgentSkillGuide.install()
         ManagerApp.main()
         releaseManagerLock()
         exit(0)
@@ -54,37 +67,6 @@ enum ManagerGUI {
         managerLock?.release()
         managerLock = nil
     }
-
-    /// 在释放锁后执行重启启动；若启动失败则尝试重新拿回单实例锁。
-    static func withLockReleasedForRelaunch(
-        workspace: SafarierWorkspace?,
-        launch: () throws -> Void
-    ) rethrows {
-        releaseManagerLock()
-        do {
-            try launch()
-        } catch {
-            if let workspace { _ = acquireManagerLock(for: workspace) }
-            throw error
-        }
-    }
-
-    static func showAgentSetup() {
-        let alert = NSAlert()
-        alert.messageText = L10n.text("AI Agent 接入")
-        do {
-            _ = try AgentSkillGuide.install()
-            alert.informativeText = L10n.text("已同步 safarier-browser Skill 到 Claude Code 与 Codex 的技能目录。重新加载 Agent 的技能列表后，即可操作环境、填表和截图。其他客户端可导入指南。\n\n遇到验证码或需要确认的步骤，可用 agent focus 切回窗口人工完成。")
-        } catch {
-            alert.informativeText = L10n.text("Skill 同步失败：%@\n可拷贝指南后手动导入。", error.localizedDescription)
-        }
-        alert.addButton(withTitle: L10n.text("拷贝接入指南"))
-        alert.addButton(withTitle: L10n.text("关闭"))
-        if alert.runModal() == .alertFirstButtonReturn {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(AgentSkillGuide.markdown, forType: .string)
-        }
-    }
 }
 
 struct ManagerApp: App {
@@ -111,15 +93,8 @@ struct ManagerApp: App {
         .defaultSize(width: 1080, height: 700)
         .commands {
             SidebarCommands()
-            CommandGroup(replacing: .appInfo) {
-                Button("关于 Safarier") { AboutAndUpdateController.showAbout() }
-                Button("检查更新…") { AboutAndUpdateController.checkForUpdates() }
-            }
-            CommandGroup(replacing: .help) {
-                Button("Safarier GitHub 主页") { AboutAndUpdateController.openGitHub() }
-                Button("查看最新版本 (GitHub Releases)") { AboutAndUpdateController.openReleases() }
-                Button("反馈问题 (GitHub Issues)") { AboutAndUpdateController.openIssues() }
-            }
+            CommandGroup(replacing: .appInfo) {}
+            CommandGroup(replacing: .help) {}
             CommandGroup(replacing: .newItem) {
                 Button("新建环境…") { model.sheet = .newProfile }
                     .keyboardShortcut("n")
@@ -139,9 +114,6 @@ struct ManagerApp: App {
                     .disabled(model.subscriptions.isEmpty)
                 Button("重新读取数据") { model.reload() }
                     .keyboardShortcut("r")
-            }
-            CommandMenu("AI Agent") {
-                Button("AI Agent 接入…") { ManagerGUI.showAgentSetup() }
             }
             CommandGroup(after: .windowArrangement) {
                 Button("打开环境管理器") {

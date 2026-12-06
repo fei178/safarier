@@ -4,7 +4,6 @@
   <p><strong>The Native Safari Multi-Environment Browser for macOS</strong></p>
   <p>Run dozens of isolated accounts side-by-side — powered by Apple's real Safari engine, Safari Private Browsing protection, 34 authentic Mac hardware presets, and built-in global proxy routing.</p>
   <p>
-    <a href="https://github.com/Cd1s/safarier/releases/latest"><img src="https://img.shields.io/badge/Release-v1.6.0-0A84FF?style=flat-square" alt="Release v1.6.0" /></a>
     <img src="https://img.shields.io/badge/macOS-14.0%2B-1d1d1f?style=flat-square&logo=apple" alt="macOS 14.0+" />
     <img src="https://img.shields.io/badge/Apple%20Silicon%20%26%20Intel-Universal-34C759?style=flat-square" alt="Universal" />
     <img src="https://img.shields.io/badge/Engine-Native%20Safari-007AFF?style=flat-square&logo=safari" alt="Native Safari" />
@@ -37,36 +36,15 @@ Most multi-account or "fingerprint" browsers on the market are built on modified
 
 ---
 
-## Download & Install
+## Run from source
 
-### Install with Homebrew
-
-This repository doubles as a Homebrew tap — tap it by URL and install:
+On macOS 14 or later with Xcode installed, run the following from the project directory:
 
 ```sh
-brew tap cd1s/safarier https://github.com/Cd1s/safarier
-brew install --cask cd1s/safarier/safarier
+scripts/dev.sh
 ```
 
-The cask picks the Apple Silicon or Intel build automatically and can be upgraded with `brew upgrade --cask safarier`. Later releases are also picked up by the app's own **About → Check for Updates…**.
-
-### Download the zip
-
-Choose the package for your Mac from [GitHub Releases](https://github.com/Cd1s/safarier/releases/latest) (supports **macOS 14 Sonoma**, **macOS 15 Sequoia**, and later):
-
-| Edition | Recommended For | Download Package |
-|---|---|---|
-| **Apple Silicon** | Mac with **Apple Silicon** chip | [**`Safarier-v1.6.0-macOS-arm64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Intel** | Intel-based Mac | [**`Safarier-v1.6.0-macOS-x86_64.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-| **Universal** | Works on both Apple Silicon & Intel Macs | [**`Safarier-v1.6.0-macOS-universal.zip`**](https://github.com/Cd1s/safarier/releases/latest) |
-
-1. Unzip the downloaded file and drag **`Safarier.app`** into your **`Applications`** folder.
-2. If macOS prompts that the app cannot be verified on first launch, run this single command in Terminal:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/Safarier.app
-   ```
-
-The app is ad-hoc signed rather than signed with an Apple Developer ID and notarized, so it is distributed through this repository as a Homebrew tap (via `brew tap` with an explicit URL) instead of the official `homebrew-cask` repository.
+To build `Safarier.app`, see the [packaging instructions](CONTRIBUTING.md#package-the-app).
 
 ---
 
@@ -141,40 +119,15 @@ Safarier is designed to feel right at home for every Mac and Safari user:
 
 ---
 
-## Built for AI Agents
-
-Control each profile through a local, owner-only CLI bridge: semantic snapshots with element references and viewport coordinates, framework-friendly form filling, character-by-character OTP input, visible-element waits, native coordinate clicks, screenshots, and tab management. Page interactions run in an isolated client world and preserve the page's JavaScript globals.
-
-Opening the manager synchronizes the **safarier-browser** Skill to `~/.claude/skills`, `~/.claude-ifrr/skills`, and `~/.agents/skills`. Reload Skill discovery in Claude Code or Codex, or use **AI Agent → AI Agent 接入…** to copy the guide for another client. Cursor and OpenCode may need manual import according to their Skill support.
-
-```sh
-SF=/Applications/Safarier.app/Contents/MacOS/Safarier
-"$SF" agent spaces
-"$SF" agent open "Test Space" https://example.com --background
-"$SF" agent snapshot "Test Space"
-"$SF" agent fill "Test Space" e1 user@example.com
-"$SF" agent click "Test Space" e2
-"$SF" agent wait "Test Space" 'input[autocomplete="one-time-code"]'
-"$SF" agent type "Test Space" 'input[autocomplete="one-time-code"]' 123456
-"$SF" agent screenshot "Test Space" /tmp/page.png
-"$SF" agent focus "Test Space"
-```
-
-Use `agent eval` to batch asynchronous steps with `safarier.fill`, `safarier.type`, `safarier.waitFor`, and `safarier.snapshot`; use `agent skill` for the full guide. Different profiles can run concurrently. The `123456` code above is test data: supply only a code you are authorized to use.
-
-This supports authorized form testing and assisted registration. CAPTCHA challenges, passkey confirmation, and other human verification remain a human handoff through `agent focus`; no CAPTCHA solver is included. DOM helpers generate synthetic events; native coordinate clicks dispatch through AppKit, which does not guarantee acceptance by a website. A successful command should be followed by a snapshot to verify the result.
-
----
-
 ## Contributing
 
-Bug reports, feature requests and pull requests are welcome — please use the issue forms and the PR checklist. Before changing code, read the [Contributing Guide](CONTRIBUTING.md): the core rules (zero JS injection, runtime-verified Native Engine Bridge capabilities with safe fallback, fail-closed proxies), the project layout, and how to verify changes with `swift test` and `safarier probe`.
+For the project layout, runtime capability checks, proxy behavior and verification with `swift test` and `safarier probe`, see the [Contributing Guide](CONTRIBUTING.md).
 
 ---
 
 ## License & Acknowledgments
 
-Safarier is built natively with Swift and Apple WebKit for macOS. `Safarier.app` bundles an unmodified Universal helper build of [SagerNet/sing-box](https://github.com/SagerNet/sing-box) (GPL-3.0-or-later) for multi-protocol proxy routing; full license notices are included inside the application bundle under `Contents/Resources/ThirdParty/sing-box/`.
+Safarier is built natively with Swift and Apple WebKit for macOS. `Safarier.app` bundles an unmodified Universal helper build of [SagerNet/sing-box](https://sing-box.sagernet.org/) (GPL-3.0-or-later) for multi-protocol proxy routing; full license notices are included inside the application bundle under `Contents/Resources/ThirdParty/sing-box/`.
 
 - Community & Links: [LINUX DO](https://linux.do)
 

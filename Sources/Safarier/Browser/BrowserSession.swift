@@ -33,7 +33,6 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private(set) var viewportFit: ViewportFit?
     private var controllers: [BrowserWindowController] = []
     private var sourceWindows: [PageSourceWindowController] = []
-    private(set) var agentBridge: AgentBridgeServer?
     private var reportPrinted = false
     private var didFinishLaunching = false
     private var pendingStartup: (urls: [URL], background: Bool)?
@@ -103,27 +102,12 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     // MARK: - 窗口与标签
 
-    @discardableResult
-    func startAgentBridge() throws -> AgentBridgeServer {
-        if let existing = agentBridge { return existing }
-        let server = AgentBridgeServer(session: self, socketURL: workspace.agentSocketURL(for: profile.id))
-        try server.start()
-        agentBridge = server
-        return server
-    }
-
-    func stopAgentBridge() {
-        agentBridge?.stop()
-        agentBridge = nil
-    }
-
     func start(url: URL?, background: Bool = false) {
         start(urls: url.map { [$0] } ?? [], background: background)
     }
 
     /// 启动页签共用一个窗口，全部挂好后再统一选中第一项并决定前后台显示，避免中途切页和窗口闪烁。
     func start(urls: [URL], background: Bool = false) {
-        _ = try? startAgentBridge()
         let first = openWindow(url: urls.first, background: true)
         first.window.center()
         var anchor = first
@@ -141,10 +125,37 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 避免窗口在 AppKit 尚未完成启动握手前抢先订到前台而偶发无法响应点击。
     func scheduleStart(urls: [URL], background: Bool = false) {
         if didFinishLaunching {
-            start(urls: urls, background: background)
+            importInitialCookiesThenStart(urls: urls, background: background)
         } else {
             pendingStartup = (urls, background)
         }
+    }
+
+    private func importInitialCookiesThenStart(urls: [URL], background: Bool) {
+        let imports = workspace.pendingCookieImports
+        do {
+            guard let pending = try imports.load(for: profile.id) else {
+                start(urls: urls, background: background)
+                return
+            }
+            let result = try CookieImportParser.parse(pending.raw, defaultDomain: pending.targetDomain)
+            Task {
+                await DataStoreManager().importCookies(result.cookies, to: configuration.websiteDataStore.httpCookieStore)
+                do {
+                    try imports.remove(for: profile.id)
+                    start(urls: urls, background: background)
+                } catch {
+                    cookieStartupFailed(error)
+                }
+            }
+        } catch {
+            cookieStartupFailed(error)
+        }
+    }
+
+    private func cookieStartupFailed(_ error: Error) {
+        FileHandle.standardError.write(Data("[cookie] 首次导入失败：\(error.localizedDescription)\n".utf8))
+        NSApp.terminate(nil)
     }
 
     /// 仅供启动阶段批量挂入后续页签，不修改当前选中页签或窗口层级。
@@ -443,10 +454,6 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     @objc func toggleConfirmBeforeClose(_ sender: Any?) { confirmsBeforeClose.toggle() }
 
-    @objc func showAbout(_ sender: Any?) { AboutAndUpdateController.showAbout(context: .browser) }
-    @objc func checkForUpdates(_ sender: Any?) { AboutAndUpdateController.checkForUpdates(context: .browser) }
-    @objc func openGitHub(_ sender: Any?) { AboutAndUpdateController.openGitHub() }
-
     private var keyController: BrowserWindowController? {
         guard let key = NSApp.keyWindow else { return nil }
         return controllers.first { $0.window === key }
@@ -663,7 +670,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         didFinishLaunching = true
         guard let startup = pendingStartup else { return }
         pendingStartup = nil
-        start(urls: startup.urls, background: startup.background)
+        importInitialCookiesThenStart(urls: startup.urls, background: startup.background)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -702,7 +709,6 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     func applicationWillTerminate(_ notification: Notification) {
         // ⌘Q 时窗口都还开着：记下全部标签。关掉最后一个窗口时已经在关窗口那里记过了。
         if !controllers.isEmpty { saveLastSession(openTabURLs) }
-        stopAgentBridge()
         RunnerMain.stopSingbox()
     }
 }

@@ -3,7 +3,6 @@ import Foundation
 /// 本地元数据目录的布局。Manager 和 Runner 用同一个根目录（默认 Application Support，可用 SAFARIER_HOME 覆盖）。
 public struct SafarierWorkspace: Sendable {
     public let root: URL
-    public var rootDirectory: URL { root }
 
     public init(root: URL) {
         self.root = root
@@ -18,13 +17,14 @@ public struct SafarierWorkspace: Sendable {
     public var subscriptions: SubscriptionRepository { .subscriptions(in: root) }
     public var locksDirectory: URL { root.appendingPathComponent("locks", isDirectory: true) }
     public var logsDirectory: URL { root.appendingPathComponent("logs", isDirectory: true) }
-    /// AI Agent 自动化桥接的本地 Unix Domain Socket 目录（每个运行中的环境一个 `.sock`）。
-    public var agentSocketDirectory: URL { rootDirectory.appendingPathComponent("agent", isDirectory: true) }
     /// sing-box 的配置和 pid 文件（每个 profile 一份）。配置里有节点凭据，Runner 退出时删除。
     public var singboxDirectory: URL { root.appendingPathComponent("sing-box", isDirectory: true) }
     /// Imported WebExtension resources, kept outside profile metadata so the same resource can be enabled per Profile.
     public var extensionsDirectory: URL { root.appendingPathComponent("extensions", isDirectory: true) }
     public var extensionsStoreURL: URL { root.appendingPathComponent("extensions.json") }
+    public var pendingCookieImports: PendingCookieImportStore {
+        PendingCookieImportStore(directory: root.appendingPathComponent("pending-cookies", isDirectory: true))
+    }
 
     public func extensionRecords() throws -> [SafarierExtensionRecord] {
         try JSONDocumentStore<SafarierExtensionRecord>(fileURL: extensionsStoreURL).load()
@@ -141,11 +141,6 @@ public struct SafarierWorkspace: Sendable {
         logsDirectory.appendingPathComponent("\(profileID.uuidString).log")
     }
 
-    /// 指定环境的 AI Agent 本地自动化 socket 路径。
-    public func agentSocketURL(for profileID: UUID) -> URL {
-        agentSocketDirectory.appendingPathComponent("\(profileID.uuidString).sock")
-    }
-
     /// 持久环境的浏览历史和上次会话的标签（每个环境一个文件，见 `BrowsingHistoryStore`）。
     public var historyDirectory: URL { root.appendingPathComponent("history", isDirectory: true) }
 
@@ -153,7 +148,7 @@ public struct SafarierWorkspace: Sendable {
         historyDirectory.appendingPathComponent("\(profileID.uuidString).json")
     }
 
-    /// 删除环境之后清掉它留下的文件：Runner 日志、锁文件、Agent socket、sing-box 的配置（含节点凭据）和 pid、浏览历史。
+    /// 删除环境之后清掉它留下的文件：Runner 日志、锁文件、sing-box 的配置（含节点凭据）和 pid、浏览历史。
     /// 只在环境没在运行时调用。
     public func removeRunnerArtifacts(for profileID: UUID) {
         let id = profileID.uuidString
@@ -161,11 +156,11 @@ public struct SafarierWorkspace: Sendable {
             runnerLogURL(for: profileID),
             historyURL(for: profileID),
             locksDirectory.appendingPathComponent("\(id).lock"),
-            agentSocketURL(for: profileID),
             singboxDirectory.appendingPathComponent("\(id).json"),
             singboxDirectory.appendingPathComponent("\(id).pid"),
             singboxDirectory.appendingPathComponent("mieru/\(id).json"),
             singboxDirectory.appendingPathComponent("mieru/\(id).pid"),
+            pendingCookieImports.url(for: profileID),
         ] {
             try? FileManager.default.removeItem(at: url)
         }

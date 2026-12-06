@@ -31,4 +31,8 @@ xcrun vtool -show-build "$BIN" | awk -v expected="$SDK_VERSION" '
   END { exit !(minimum == "14" && sdk == normalized(expected)) }
 ' || { echo "SDK metadata mismatch; refusing to launch $BIN" >&2; exit 1; }
 
+# Keep the designated requirement stable across rebuilds so Keychain remembers this app.
+codesign --force --sign - --identifier sh.safarier.app \
+  --requirements '=designated => identifier "sh.safarier.app"' "$BIN"
+
 exec "$BIN" "$@"

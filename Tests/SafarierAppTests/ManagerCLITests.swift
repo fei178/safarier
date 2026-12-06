@@ -93,4 +93,36 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertNotEqual(ManagerCLI.run(["profile", "create", "--name", "InvalidFollow", "--bypass-system-proxy", "--lang", "proxy"]), 0, "本机网络直连不允许跟随代理语言")
         XCTAssertNotEqual(ManagerCLI.run(["profile", "update", created.id.uuidString, "--tz", "proxy"]), 0, "直连/本机网络环境不允许更新为跟随代理时区")
     }
+
+    func testPrivateCredentialsFollowCLICloneUnbindAndDelete() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = SafarierWorkspace(root: root)
+        let credentials = InMemoryCredentialStore()
+        let proxy = ProfileProxy(kind: .httpConnect, host: "proxy.example", port: 8080, username: "user")
+        let profile = Profile(name: "Original", mode: .ephemeral, privateProxy: proxy)
+        let key = ProfileProxy.credentialKey(for: profile.id)
+        try workspace.profiles.insert(profile)
+        try credentials.setPassword("test-password", forKey: key)
+        try workspace.pendingCookieImports.stage(PendingCookieImport(raw: "a=b", targetDomain: "example.com"), for: profile.id)
+
+        let source = try ParsedArguments([profile.id.uuidString])
+        XCTAssertEqual(try ManagerCLI.cloneProfile(workspace, source, credentials: credentials), 0)
+        let copy = try XCTUnwrap(workspace.profiles.all().first { $0.id != profile.id })
+        let copyKey = ProfileProxy.credentialKey(for: copy.id)
+        XCTAssertEqual(try credentials.password(forKey: copyKey), "test-password")
+        XCTAssertNil(try workspace.pendingCookieImports.load(for: copy.id))
+
+        let invalidUpdate = try ParsedArguments([copy.id.uuidString, "--proxy", "none", "--name", ""])
+        XCTAssertThrowsError(try ManagerCLI.updateProfile(workspace, invalidUpdate, credentials: credentials))
+        XCTAssertEqual(try credentials.password(forKey: copyKey), "test-password")
+        let unbind = try ParsedArguments([copy.id.uuidString, "--proxy", "none"])
+        XCTAssertEqual(try ManagerCLI.updateProfile(workspace, unbind, credentials: credentials), 0)
+        XCTAssertNil(try credentials.password(forKey: copyKey))
+        XCTAssertEqual(try credentials.password(forKey: key), "test-password")
+
+        XCTAssertEqual(try ManagerCLI.deleteProfile(workspace, source, credentials: credentials), 0)
+        XCTAssertNil(try credentials.password(forKey: key))
+        XCTAssertNil(try workspace.pendingCookieImports.load(for: profile.id))
+    }
 }

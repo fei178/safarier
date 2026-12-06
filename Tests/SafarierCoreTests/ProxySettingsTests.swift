@@ -28,6 +28,15 @@ final class ProxySettingsTests: XCTestCase {
         }
     }
 
+    func testHostRejectsUnparsedCredentialsAndAcceptsIPv6() {
+        for host in ["proxy.example.com:70000:user:secret", "user:secret@proxy.example.com"] {
+            XCTAssertThrowsError(try ProxySettings(name: "P", kind: .socks5, host: host, port: 1080).validate())
+        }
+        for host in ["2001:db8::1", "[2001:db8::1]", "fe80::1%en0"] {
+            XCTAssertNoThrow(try ProxySettings(name: "P", kind: .socks5, host: host, port: 1080).validate())
+        }
+    }
+
     func testPortZeroThrows() {
         let proxy = ProxySettings(name: "P", kind: .socks5, host: "1.2.3.4", port: 0)
         XCTAssertThrowsError(try proxy.validate()) { error in

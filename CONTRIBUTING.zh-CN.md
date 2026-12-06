@@ -121,40 +121,19 @@ swift run Safarier probe <PROFILE_ID> [--url https://example.com] [--spi afp,tz,
 ```sh
 scripts/build-singbox.sh                        # 交叉编译 darwin/arm64 + amd64 的 sing-box（需要 Go）
 scripts/build-mieru.sh                          # 下载并校验官方 Mieru 两个 macOS 架构
-SAFARIER_ARCH=universal scripts/build-app.sh    # universal | arm64 | x86_64 → dist/Safarier.app
+SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/Safarier.app
 ```
 
-`SAFARIER_VERSION` 覆盖版本号，`SAFARIER_ICON_STYLE` 选图标（`meridian`、`prism`、`titanium`、`shield`）。应用是 ad-hoc 签名，可以用 `codesign --verify --deep --strict dist/Safarier.app` 和 `lipo -archs` 检查。
-
-CI（`.github/workflows/ci.yml`）在每次 push 和 PR 时，用 GitHub 的 macOS 运行器、对着要打包的 sing-box 版本跑完整 `swift test`。手边没有 Mac 也能发版：改 `scripts/build-app.sh` 里的版本号和 README 徽章，新增 `.github/release-notes/v<版本>.md`，合进 main 后运行 **Release** 工作流（Actions → Release → Run workflow，版本号不带 `v`）。它会跑测试、打三个 ZIP 和对应的 `.sha256`，解压后逐个用 `codesign` 和无头 `probe` 检查，然后建成**草稿** Release。草稿对应用内更新和 Homebrew 都不可见；下载确认没问题再点发布，`update-cask.yml` 会自动更新 Cask。手边不方便打开网页编辑草稿时（例如在手机上），可以用同一个版本号运行 **Publish Release** 工作流：它把草稿发布为最新版本，并自己更新 Cask，因为用 `GITHUB_TOKEN` 发布的 Release 不会触发 `update-cask.yml`。
-
-### 更新 Homebrew Cask
-
-本仓库自身就是 Homebrew tap：`Casks/safarier.rb` 在仓库根，用户用显式 URL tap 安装（`brew tap cd1s/safarier https://github.com/Cd1s/safarier` → `brew install --cask cd1s/safarier/safarier`）。
-
-发新版后更新 cask 由 GitHub Actions 自动完成（`.github/workflows/update-cask.yml` 监听 `release: published`，跑 `scripts/update-cask.sh` 后提交到 main；更新失败会等 60 秒重试一次，仍失败就在 Actions 里 re-run 或本地跑同一脚本兜底，也可以手改 `version` 和两个 `sha256`，共三行）：
-
-```sh
-scripts/update-cask.sh              # 用最新 Release
-scripts/update-cask.sh v1.2.5       # 指定 tag
-```
-
-脚本从 Release 里发布的 `*.zip.sha256` 读取校验值；缺 zip 或 sha256 资产时直接失败，不写半套数据。改完随发版 commit 提交，上游 PR 会带上它。注意 `brew tap` 克隆的是已提交内容，所以 cask 要提交后才会对 tap 用户生效；推上去后用上面的两行安装命令验证即可。
-
-应用没有 Apple Developer ID 签名和公证，官方 `homebrew-cask` 会拒绝（签名审计 + 仓库年龄要求），所以走仓库即 tap 的自分发。Cask 里**不要**加 `xattr -dr com.apple.quarantine` 之类的 postflight 来绕过 Gatekeeper：Homebrew 会把去掉隔离属性的下载包视为可信来源，这会削弱用户首次启动时的系统确认。首次启动由用户按正常流程在「系统设置 → 隐私与安全性」里点「仍要打开」。
-
-因为应用会自己下载并原地替换，Cask 标了 `auto_updates true`；`brew upgrade --cask` 和应用内的「检查更新」都能升级。
-
-将来如果上游建了专门的 tap 仓库（如 `Cd1s/homebrew-safarier`），把 `Casks/safarier.rb` 原样搬过去即可，安装命令也会简化成一行 `brew install --cask cd1s/safarier/safarier`（简写自动 tap）。
+`SAFARIER_ARCH` 可选 `universal`（默认）、`arm64` 或 `x86_64`。`SAFARIER_VERSION` 覆盖版本号，`SAFARIER_ICON_STYLE` 选图标（`meridian`、`prism`、`titanium`、`shield`）。应用是 ad-hoc 签名，可以用 `codesign --verify --deep --strict dist/Safarier.app` 和 `lipo -archs` 检查。
 
 ## 4. 提交 Issue 与 PR 指南
 
-**Issue**：使用「问题反馈」或「功能建议」表单，写明 macOS 版本、芯片、出站方式、模拟机型和语言时区设置。敏感信息一律脱敏：不贴订阅链接、节点链接、密码和真实 IP。
+**Issue**：报告问题时，写明 macOS 版本、芯片、出站方式、模拟机型和语言时区设置。敏感信息一律脱敏：不贴订阅链接、节点链接、密码和真实 IP。
 
 **Pull Request**：
 
 1. 一个 PR 只解决一个问题，改了的行为都要加或更新测试。
-2. 填写 PR 检查清单：没有页面脚本，运行时方法签名与能力已核验且能安全降级，代理仍然 Fail-Closed，参数和日志里没有密钥。
+2. 核验运行时方法签名、安全降级和代理 Fail-Closed 行为。检查页面脚本注入，以及参数和日志中的密钥泄露。
 3. 贴上 `swift test` 的最后几行。涉及环境模拟或代理的改动，再附探针输出或界面实测记录。
 4. 照周围代码的风格写：注释用平实的话说明为什么这样做。界面文案在源码里保持中文（它就是本地化的键），另在 `Resources/en.lproj/Localizable.strings` 里补英文，见[界面文案与英文](#界面文案与英文)。
 5. 原生引擎桥接层的改动，先开 Issue 附上运行时方法签名与能力核验结果，再写代码。

@@ -81,8 +81,8 @@ final class StartPageTests: XCTestCase {
 
     func testDefaultFavoritesAndSections() {
         let store = StartPageStore(fileURL: nil)
-        XCTAssertEqual(store.favorites.count, 16)
-        XCTAssertEqual(Set(store.favorites.map(\.url)).count, 16)
+        XCTAssertEqual(store.favorites.count, 15)
+        XCTAssertEqual(Set(store.favorites.map(\.url)).count, store.favorites.count)
         let byTitle = Dictionary(uniqueKeysWithValues: store.favorites.map { ($0.title, $0.url.absoluteString) })
         XCTAssertEqual(byTitle["IPCheck.ing"], "https://ipcheck.ing")
         let ipCheck = store.favorites.first { $0.title == "IPCheck.ing" }
@@ -110,15 +110,15 @@ final class StartPageTests: XCTestCase {
         store.setSection(.suggestions, visible: false)
 
         let reopened = makeStore()
-        XCTAssertEqual(reopened.favorites.count, 17)
+        XCTAssertEqual(reopened.favorites.count, StartPageStore.defaultFavorites.count + 1)
         XCTAssertEqual(reopened.favorites.last?.url, added.url)
         XCTAssertFalse(reopened.isVisible(.suggestions))
         XCTAssertTrue(reopened.isVisible(.favorites))
 
         reopened.removeFavorite(url: URL(string: "https://example.com/")!)
-        XCTAssertEqual(makeStore().favorites.count, 16, "删除也写回磁盘")
+        XCTAssertEqual(makeStore().favorites.count, StartPageStore.defaultFavorites.count, "删除也写回磁盘")
         reopened.removeFavorite(url: StartPageStore.defaultFavorites[0].url)
-        XCTAssertEqual(makeStore().favorites.count, 15)
+        XCTAssertEqual(makeStore().favorites.count, StartPageStore.defaultFavorites.count - 1)
         reopened.restoreDefaultFavorites()
         XCTAssertEqual(makeStore().favorites, StartPageStore.defaultFavorites)
     }
@@ -150,6 +150,19 @@ final class StartPageTests: XCTestCase {
             XCTAssertEqual(saved, migrated.settings)
             XCTAssertEqual(makeStore().settings, migrated.settings)
         }
+    }
+
+    func testMigrationRemovesRetiredBuiltInTileAndPreservesUserFavorites() throws {
+        let url = URL(string: "https://example.com")!
+        let retired = StartPageFavorite(title: "Retired", url: url, symbol: "chevron.left.forwardslash.chevron.right",
+                                        background: "#24292F", foreground: "#FFFFFF")
+        let custom = StartPageStore.customFavorite(title: "Saved page", url: url.appendingPathComponent("work"), host: "example.com")
+        let previous = StartPageSettings(favorites: [retired, custom], hiddenSections: [.suggestions])
+        try JSONEncoder().encode(previous).write(to: fileURL)
+
+        let expected = StartPageSettings(favorites: [custom], hiddenSections: [.suggestions])
+        XCTAssertEqual(makeStore().settings, expected)
+        XCTAssertEqual(try JSONDecoder().decode(StartPageSettings.self, from: Data(contentsOf: fileURL)), expected)
     }
 
     func testMigrationKeepsExistingReplacementWithoutAddingDuplicate() throws {
@@ -193,8 +206,8 @@ final class StartPageTests: XCTestCase {
 
     func testFavoritesGridIsEightColumnsByTwoRows() throws {
         let view = makeView(store: StartPageStore(fileURL: nil))
-        XCTAssertEqual(view.tiles.count, 16)
-        XCTAssertEqual(view.visibleFavoriteCount, 16)
+        XCTAssertEqual(view.tiles.count, StartPageStore.defaultFavorites.count)
+        XCTAssertEqual(view.visibleFavoriteCount, StartPageStore.defaultFavorites.count)
         let visible = view.tiles.filter { !$0.isHidden }
         XCTAssertEqual(Set(visible.map(\.frame.minY)).count, 2, "两行")
         XCTAssertEqual(Set(visible.map(\.frame.minX)).count, 8, "八列")
@@ -221,7 +234,7 @@ final class StartPageTests: XCTestCase {
         showAll.performClick(nil)
         view.layoutSubtreeIfNeeded()
         XCTAssertTrue(view.showsAllFavorites)
-        XCTAssertEqual(view.tiles.filter { !$0.isHidden }.count, 16)
+        XCTAssertEqual(view.tiles.filter { !$0.isHidden }.count, StartPageStore.defaultFavorites.count)
     }
 
     func testSuggestionCardsAndPrivacyReport() throws {
@@ -269,7 +282,7 @@ final class StartPageTests: XCTestCase {
         store.setSection(.privacyReport, visible: false)
         XCTAssertNil(view.banner)
         store.setSection(.favorites, visible: true)
-        XCTAssertEqual(view.tiles.count, 16)
+        XCTAssertEqual(view.tiles.count, StartPageStore.defaultFavorites.count)
     }
 
     func testEditButtonPinnedBottomRight() {
@@ -306,9 +319,9 @@ final class StartPageTests: XCTestCase {
         let webView = BrowserWebView(frame: NSRect(origin: .zero, size: view.frame.size), configuration: WKWebViewConfiguration())
         let window = host(view, webView: webView)
         XCTAssertTrue(StartPageView.findWebView(near: view) === webView)
-        let github = try XCTUnwrap(view.tiles.first { $0.favorite.title == "GitHub" })
-        click(github, in: window)
-        XCTAssertEqual(webView.url?.absoluteString, "https://github.com/", "WebKit 把网址规范成带 / 的形式")
+        let apple = try XCTUnwrap(view.tiles.first { $0.favorite.title == "Apple" })
+        click(apple, in: window)
+        XCTAssertEqual(webView.url?.absoluteString, "https://www.apple.com/", "WebKit 把网址规范成带 / 的形式")
         XCTAssertTrue(view.isHidden)
     }
 
@@ -354,11 +367,11 @@ final class StartPageTests: XCTestCase {
 
         menu.performActionForItem(at: 1)
         XCTAssertFalse(store.favorites.contains { $0.title == "YouTube" })
-        XCTAssertEqual(view.tiles.count, 15, "删除后起始页跟着刷新")
+        XCTAssertEqual(view.tiles.count, StartPageStore.defaultFavorites.count - 1, "删除后起始页跟着刷新")
         let another = try XCTUnwrap(view.tiles.first).makeMenu()
         another.performActionForItem(at: 3)
         XCTAssertEqual(store.favorites, StartPageStore.defaultFavorites)
-        XCTAssertEqual(view.tiles.count, 16)
+        XCTAssertEqual(view.tiles.count, StartPageStore.defaultFavorites.count)
     }
 
     func testEditorTogglesSectionsAndAddsFavorites() throws {

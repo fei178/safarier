@@ -29,7 +29,6 @@ curl --fail --location --retry 3 "https://raw.githubusercontent.com/enfein/mieru
 grep -q 'GNU GENERAL PUBLIC LICENSE' "$OUT/LICENSE"
 {
   echo "Mieru ${VERSION}, GPL-3.0-or-later, unmodified official release binaries."
-  echo "Source: https://github.com/enfein/mieru/tree/v${VERSION}"
   echo "Source archive: https://github.com/enfein/mieru/archive/refs/tags/v${VERSION}.tar.gz"
   echo "Build from source: CGO_ENABLED=0 GOOS=darwin GOARCH=<arm64|amd64> go build ./cmd/mieru"
   for arch in arm64 amd64; do

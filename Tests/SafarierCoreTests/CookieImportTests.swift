@@ -58,6 +58,28 @@ final class CookieImportTests: XCTestCase {
         XCTAssertNil(result.cookies[1].expiresDate)
     }
 
+    func testParsesNameValuePairsForOneDomain() throws {
+        let result = try CookieImportParser.parse(
+            "session=abc==; theme=dark\nlanguage=en-US",
+            defaultDomain: ".example.com"
+        )
+
+        XCTAssertEqual(result.format, .nameValue)
+        XCTAssertEqual(result.cookies.map(\.name), ["session", "theme", "language"])
+        XCTAssertEqual(result.cookies.map(\.value), ["abc==", "dark", "en-US"])
+        XCTAssertTrue(result.cookies.allSatisfy { $0.domain == ".example.com" })
+        XCTAssertEqual(result.skippedCount, 0)
+    }
+
+    func testNameValuePairsRequireDomain() {
+        XCTAssertThrowsError(try CookieImportParser.parse("session=abc")) {
+            XCTAssertEqual($0 as? CookieImportError, .missingDomain)
+        }
+        XCTAssertThrowsError(try CookieImportParser.parse("session=abc", defaultDomain: "https://example.com/path")) {
+            XCTAssertEqual($0 as? CookieImportError, .invalidDomain)
+        }
+    }
+
     func testErrorsOnEmptyOrInvalidInput() {
         XCTAssertThrowsError(try CookieImportParser.parse("   ")) { error in
             XCTAssertEqual(error as? CookieImportError, .emptyInput)

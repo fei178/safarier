@@ -134,8 +134,12 @@ public final class DataStoreManager {
     public func importCookies(_ cookies: [HTTPCookie], for profileID: UUID) async {
         Self.ensureWebKitInitialized()
         let cookieStore = WKWebsiteDataStore(forIdentifier: profileID).httpCookieStore
+        await importCookies(cookies, to: cookieStore)
+    }
+
+    public func importCookies(_ cookies: [HTTPCookie], to store: WKHTTPCookieStore) async {
         for cookie in cookies {
-            await cookieStore.setCookie(cookie)
+            await store.setCookie(cookie)
         }
     }
 

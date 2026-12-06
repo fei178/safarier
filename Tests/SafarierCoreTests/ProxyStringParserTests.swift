@@ -50,6 +50,7 @@ final class ProxyStringParserTests: XCTestCase {
         XCTAssertNil(ProxyStringParser.parse("2001:db8::1"))
         XCTAssertNil(ProxyStringParser.parse("example.com"))
         XCTAssertNil(ProxyStringParser.parse("1.2.3.4:70000:u:p"))
+        XCTAssertNil(ProxyStringParser.parse("https://user:secret@proxy.example.com:443"))
         XCTAssertNil(ProxyStringParser.parse(""))
     }
 

@@ -121,40 +121,19 @@ Attach the relevant part of the probe output to any PR that changes simulation, 
 ```sh
 scripts/build-singbox.sh                        # cross-compiles darwin/arm64 + amd64 sing-box (needs Go)
 scripts/build-mieru.sh                          # fetch and verify both official macOS Mieru architectures
-SAFARIER_ARCH=universal scripts/build-app.sh    # universal | arm64 | x86_64 → dist/Safarier.app
+SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/Safarier.app
 ```
 
-`SAFARIER_VERSION` overrides the version and `SAFARIER_ICON_STYLE` picks the icon (`meridian`, `prism`, `titanium`, `shield`). The app is ad-hoc signed. Check it with `codesign --verify --deep --strict dist/Safarier.app` and `lipo -archs`.
-
-CI (`.github/workflows/ci.yml`) runs the full `swift test` on a GitHub macOS runner against the bundled sing-box version for every push and pull request. To cut a release without a local Mac, bump the version in `scripts/build-app.sh` and the README badges, add `.github/release-notes/v<version>.md`, merge to main, then run the **Release** workflow (Actions → Release → Run workflow, version without `v`). It tests, builds the three ZIPs and their `.sha256` files, checks each extracted package with `codesign` and a headless `probe`, and creates a **draft** release. Drafts are invisible to the in-app updater and Homebrew; download and check them, then publish, and `update-cask.yml` updates the cask. If the web editor is not at hand (for example on a phone), run the **Publish Release** workflow with the same version instead: it publishes the draft as the latest release and updates the cask itself, because a release published by `GITHUB_TOKEN` does not trigger `update-cask.yml`.
-
-### Update the Homebrew Cask
-
-This repository doubles as a Homebrew tap: `Casks/safarier.rb` sits at the repo root, and users install via an explicit URL (`brew tap cd1s/safarier https://github.com/Cd1s/safarier` → `brew install --cask cd1s/safarier/safarier`).
-
-After a release, the cask is updated automatically by GitHub Actions (`.github/workflows/update-cask.yml` listens for `release: published`, runs `scripts/update-cask.sh`, and pushes to main; on failure it retries once after 60 seconds, and if that still fails re-run the workflow in Actions or run the same script locally as a fallback, or hand-edit `version` and the two `sha256` lines — three lines in total):
-
-```sh
-scripts/update-cask.sh              # latest release
-scripts/update-cask.sh v1.2.5       # a specific tag
-```
-
-The script reads checksums from the release's published `*.zip.sha256` assets; it fails instead of writing a half-updated file when a zip or its sha256 asset is missing. Commit the change together with the release — the upstream PR carries it. `brew tap` clones committed content, so the cask only takes effect for tap users once committed; verify after pushing with the two install commands above.
-
-The app is not signed with an Apple Developer ID or notarized, which the official `homebrew-cask` repository rejects (signing audit plus repository age requirements), so it ships with this repository acting as the tap. Do **not** add a postflight that strips `com.apple.quarantine`: Homebrew treats a download without quarantine as trusted, which removes the user's first-launch confirmation. Users approve the app through System Settings → Privacy & Security like any other unsigned download.
-
-Because the app downloads and replaces itself, the Cask sets `auto_updates true`; both `brew upgrade --cask` and the in-app **Check for Updates…** work.
-
-If upstream later creates a dedicated tap repository (e.g. `Cd1s/homebrew-safarier`), move `Casks/safarier.rb` there as-is and the install shortens to a single `brew install --cask cd1s/safarier/safarier` (shorthand auto-tap).
+`SAFARIER_ARCH` selects `universal` (default), `arm64` or `x86_64`. `SAFARIER_VERSION` overrides the version and `SAFARIER_ICON_STYLE` picks the icon (`meridian`, `prism`, `titanium`, `shield`). The app is ad-hoc signed. Check it with `codesign --verify --deep --strict dist/Safarier.app` and `lipo -archs`.
 
 ## 4. Submitting Issues & PRs
 
-**Issues**: use the Bug report or Feature request form. Include the macOS version, chip, outbound type, device model and language / time-zone settings. Redact everything sensitive: no subscription URLs, node links, passwords or real IPs.
+**Issues**: include the macOS version, chip, outbound type, device model and language / time-zone settings. Redact everything sensitive: no subscription URLs, node links, passwords or real IPs.
 
 **Pull requests**:
 
 1. Keep each PR focused on one problem, and add or update tests for every behavior you change.
-2. Fill in the PR checklist: no page scripts, runtime signatures and capabilities verified with safe fallback, proxy still fail-closed, no secrets in arguments or logs.
+2. Verify the runtime signatures, safe fallback and fail-closed proxy behavior. Check for injected page scripts and secrets in arguments or logs.
 3. Paste the end of your `swift test` output. For simulation or proxy changes, also attach probe output or a manual check.
 4. Follow the surrounding code style. Comments explain *why* in plain words. User-facing strings stay in Chinese in the source (they are the localization keys) and get an English entry in `Resources/en.lproj/Localizable.strings`; see [Localization](#localization).
 5. Changes to the Native Engine Bridge need an issue with runtime signature and capability verification results first.

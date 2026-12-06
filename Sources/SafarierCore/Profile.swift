@@ -13,6 +13,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var name: String
     public var mode: ProfileMode
+    public var privateProxy: ProfileProxy?
     public var proxyID: UUID?
     public let createdAt: Date
     /// BCP-47 语言标签，如 ["en-US", "en"]；空数组按有效时区匹配，没有地区时区时跟随系统。
@@ -47,9 +48,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     /// `MacDeviceModel.id`；nil 表示跟随系统。
     public var deviceModel: String?
 
-    /// 环境的唯一有效出站方式；统一封装底层互斥字段，磁盘 JSON 结构保持完全兼容。
+    /// 环境的唯一有效出站方式，统一封装底层互斥字段。
     public enum Outbound: Equatable, Sendable {
         case direct(bypassSystemProxy: Bool)
+        case privateProxy(ProfileProxy)
         case proxy(UUID)
         case subscriptionNode(subscriptionID: UUID, nodeName: String)
         case customSingbox(String)
@@ -63,6 +65,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         if let subscriptionID {
             return .subscriptionNode(subscriptionID: subscriptionID, nodeName: nodeName ?? "")
         }
+        if let privateProxy { return .privateProxy(privateProxy) }
         if let proxyID {
             return .proxy(proxyID)
         }
@@ -71,6 +74,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
 
     /// 原子切换出站方式，自动清零其余互斥字段。
     public mutating func setOutbound(_ newOutbound: Outbound) {
+        privateProxy = nil
         proxyID = nil
         subscriptionID = nil
         nodeName = nil
@@ -79,6 +83,8 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         switch newOutbound {
         case .direct(let bypass):
             bypassSystemProxy = bypass
+        case .privateProxy(let proxy):
+            privateProxy = proxy
         case .proxy(let id):
             proxyID = id
         case .subscriptionNode(let id, let name):
@@ -94,6 +100,8 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         switch outbound {
         case .direct(let bypass):
             return bypass
+        case .privateProxy:
+            return false
         case .proxy(let id):
             return hasUpstreamProxy(id)
         case .subscriptionNode, .customSingbox:
@@ -103,7 +111,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
 
     /// 是否配置了远程出站代理（独立代理、订阅节点或自定义 sing-box 出站）。
     public var hasOutboundProxy: Bool {
-        proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        privateProxy != nil || proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     /// 自定义语言优先；自动语言按配置或代理解析出的时区匹配，再退回代理国家和系统。
@@ -118,6 +126,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         id: UUID = UUID(),
         name: String,
         mode: ProfileMode,
+        privateProxy: ProfileProxy? = nil,
         proxyID: UUID? = nil,
         createdAt: Date = Date(),
         languages: [String] = [],
@@ -135,10 +144,11 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         hideApplePayCardStatus: Bool = true,
         startupTabs: [StartupTab]? = nil
     ) {
-        let hasProxy = proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasProxy = privateProxy != nil || proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         self.id = id
         self.name = name
         self.mode = mode
+        self.privateProxy = privateProxy
         self.proxyID = proxyID
         self.createdAt = createdAt
         self.languages = languages
@@ -158,7 +168,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
 
     /// 旧版 JSON 只有 id/name/mode/createdAt（及可选 proxyID），新增字段（含 spi）缺失时使用默认值。
     private enum CodingKeys: String, CodingKey {
-        case id, name, mode, proxyID, createdAt, languages, timeZoneIdentifier, startURL, notes, spi
+        case id, name, mode, privateProxy, proxyID, createdAt, languages, timeZoneIdentifier, startURL, notes, spi
         case subscriptionID, nodeName, deviceModel, followProxyLanguages, followProxyTimeZone
         case customOutboundJSON, bypassSystemProxy, hideApplePayCardStatus, startupTabs
     }
@@ -168,6 +178,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         mode = try container.decode(ProfileMode.self, forKey: .mode)
+        privateProxy = try container.decodeIfPresent(ProfileProxy.self, forKey: .privateProxy)
         proxyID = try container.decodeIfPresent(UUID.self, forKey: .proxyID)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         languages = try container.decodeIfPresent([String].self, forKey: .languages) ?? []
@@ -197,6 +208,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
         try container.encode(mode, forKey: .mode)
+        try container.encodeIfPresent(privateProxy, forKey: .privateProxy)
         try container.encodeIfPresent(proxyID, forKey: .proxyID)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(languages, forKey: .languages)
@@ -237,7 +249,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     /// 复制设置（出站、语言、时区、机型、原生引擎接口、备注……），用新的 id，所以有自己全新的网站数据目录，不带原环境的 Cookie。
     public func duplicated(name newName: String, id newID: UUID = UUID(), createdAt: Date = Date()) -> Profile {
         Profile(
-            id: newID, name: newName, mode: mode, proxyID: proxyID, createdAt: createdAt,
+            id: newID, name: newName, mode: mode, privateProxy: privateProxy, proxyID: proxyID, createdAt: createdAt,
             languages: languages, timeZoneIdentifier: timeZoneIdentifier,
             followProxyLanguages: followProxyLanguages, followProxyTimeZone: followProxyTimeZone,
             notes: notes, spi: spi,
@@ -249,6 +261,12 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     }
 
     public func validate() throws {
+        if let privateProxy {
+            guard proxyID == nil, subscriptionID == nil, nodeName == nil, customOutboundJSON == nil, !bypassSystemProxy else {
+                throw ProfileValidationError.conflictingOutbound
+            }
+            try privateProxy.settings(for: id).validate()
+        }
         if bypassSystemProxy && (proxyID != nil || subscriptionID != nil || nodeName != nil || customOutboundJSON != nil) {
             throw ProfileValidationError.conflictingOutbound
         }

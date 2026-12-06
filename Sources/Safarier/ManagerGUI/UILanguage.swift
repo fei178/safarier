@@ -126,9 +126,7 @@ final class LanguageMenuController: NSObject, NSMenuDelegate {
         let submenu = NSMenu(title: title)
         submenu.delegate = self
         item.submenu = submenu
-        // 放在「关于 / 检查更新」所在的分隔线之后、Services 之前。
-        let index = appMenu.items.firstIndex { $0.submenu?.title == "Services" || $0.title == "Services" } ?? appMenu.items.count
-        appMenu.insertItem(item, at: max(0, index - 1))
+        appMenu.insertItem(item, at: 0)
         installedItem = item
     }
 

@@ -104,13 +104,6 @@ final class ManagerModel: ObservableObject {
     @Published var confirmation: Confirmation?
     @Published var message: Message?
 
-    /// 启动时静默检查到的新版本；`isUpdateBannerDismissed` 只隐藏本轮横幅。
-    @Published var availableUpdate: ReleaseInfo?
-    @Published var isUpdateBannerDismissed = false
-    @Published var isInstallingUpdate = false
-    @Published var updateStatusText: String?
-    @Published var showingUpdateNotes: ReleaseInfo?
-
     private var profileEditors: [UUID: ProfileEditorState] = [:]
 
     func editor(for profile: Profile) -> ProfileEditorState {
@@ -126,7 +119,6 @@ final class ManagerModel: ObservableObject {
         return false
     }
 
-    private var didCheckForUpdate = false
     private var orphanCleanupTask: Task<Void, Never>?
     private var monitor: Timer?
     private var activationObserver: NSObjectProtocol?
@@ -215,7 +207,6 @@ final class ManagerModel: ObservableObject {
     /// Runner 是独立进程，状态只能看锁：定时轮询，回到前台时顺便重读数据。
     func startMonitoring() {
         guard monitor == nil else { return }
-        checkForUpdateOnLaunch()
         monitor = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshRunningState() }
         }
@@ -245,36 +236,6 @@ final class ManagerModel: ObservableObject {
         if let profilesSyncObserver {
             DistributedNotificationCenter.default().removeObserver(profilesSyncObserver)
             self.profilesSyncObserver = nil
-        }
-    }
-
-    /// 启动后静默查一次；失败（断网、限流）不打扰用户。
-    func checkForUpdateOnLaunch() {
-        guard !didCheckForUpdate else { return }
-        didCheckForUpdate = true
-        let current = AboutAndUpdateController.currentVersion
-        Task { @MainActor [weak self] in
-            guard let status = try? await UpdateChecker.checkLatest(currentVersion: current),
-                  case .updateAvailable(_, let latest) = status else { return }
-            self?.availableUpdate = latest
-        }
-    }
-
-    func installAvailableUpdate() {
-        guard let release = availableUpdate, !isInstallingUpdate else { return }
-        isInstallingUpdate = true
-        updateStatusText = L10n.text("准备更新…")
-        Task { @MainActor [weak self] in
-            do {
-                try await AboutAndUpdateController.installUpdateAndRelaunch(release) { text in
-                    Task { @MainActor in self?.updateStatusText = text }
-                }
-                self?.updateStatusText = nil
-            } catch {
-                self?.updateStatusText = nil
-                self?.message = .init(title: L10n.text("更新失败"), detail: DisplayText.describe(error))
-            }
-            self?.isInstallingUpdate = false
         }
     }
 
@@ -507,6 +468,18 @@ final class ManagerModel: ObservableObject {
         selection = .proxy(proxy.id)
     }
 
+    func testPrivateProxy(_ proxy: ProfileProxy, password: String?, profileID: UUID?) async throws -> ProxyConnectionResult {
+        let settings = proxy.settings(for: profileID ?? UUID())
+        try settings.validate()
+        var password = password
+        if proxy.username != nil, password == nil, let profileID,
+           try workspace.profiles.record(id: profileID)?.privateProxy == proxy {
+            password = try credentials.password(forKey: ProfileProxy.credentialKey(for: profileID))
+        }
+        if proxy.username != nil, password?.isEmpty != false { throw ProxyManagementError.missingPassword }
+        return try await proxyTester(settings, proxy.username == nil ? nil : password)
+    }
+
     func deleteProxy(_ proxy: ProxySettings) throws {
         // 使用最新磁盘记录，避免侧边栏尚未刷新时删除仍被环境引用的代理。
         let users = try workspace.profiles.all().filter { $0.proxyID == proxy.id }
@@ -568,6 +541,8 @@ final class ManagerModel: ObservableObject {
             return .node(subscription, node)
         case .proxy(let id):
             return proxies.first { $0.id == id }.map(ProxyBinding.proxy) ?? .missing(id)
+        case .privateProxy(let proxy):
+            return .proxy(proxy.settings(for: profile.id))
         }
     }
 
@@ -674,7 +649,9 @@ final class ManagerModel: ObservableObject {
 
     /// 校验期间不修改磁盘记录；失败时旧配置仍然完整保留。
     func saveValidated(_ profile: Profile, isNew: Bool, executableURL: URL = SingboxProcessManager.defaultExecutableURL,
-                       expectedProfile: Profile? = nil, selectSavedProfile: Bool = true) async throws {
+                       expectedProfile: Profile? = nil, selectSavedProfile: Bool = true,
+                       privateProxyPassword: String? = nil,
+                       pendingCookieImport: PendingCookieImport? = nil) async throws {
         try profile.validate()
         var checkedProfile = profile
         if let json = profile.customOutboundJSON {
@@ -685,14 +662,38 @@ final class ManagerModel: ObservableObject {
         if let expectedProfile, try workspace.profiles.record(id: profile.id) != expectedProfile {
             throw ProfileEditorError.changedExternally
         }
-        try save(checkedProfile, isNew: isNew, selectSavedProfile: selectSavedProfile)
+        try save(checkedProfile, isNew: isNew, selectSavedProfile: selectSavedProfile,
+                 privateProxyPassword: privateProxyPassword, pendingCookieImport: pendingCookieImport)
     }
 
-    func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true) throws {
-        if isNew {
-            try workspace.profiles.insert(profile)
-        } else {
-            try workspace.profiles.update(profile)
+    func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true,
+              privateProxyPassword: String? = nil,
+              pendingCookieImport: PendingCookieImport? = nil) throws {
+        let previousProfile = isNew ? nil : try workspace.profiles.record(id: profile.id)
+        let credentialKey = ProfileProxy.credentialKey(for: profile.id)
+        let usesPrivateProxy = profile.privateProxy != nil || previousProfile?.privateProxy != nil
+        let previousPassword = usesPrivateProxy ? try credentials.password(forKey: credentialKey) : nil
+        var nextPassword: String?
+        if let proxy = profile.privateProxy, proxy.username != nil {
+            let canReusePassword = previousProfile?.privateProxy == proxy
+            nextPassword = privateProxyPassword ?? (canReusePassword ? previousPassword : nil)
+            guard nextPassword?.isEmpty == false else { throw ProxyManagementError.missingPassword }
+        }
+
+        try withProxyPassword(nextPassword, previous: previousPassword, key: credentialKey) {
+            if let pendingCookieImport {
+                try workspace.pendingCookieImports.stage(pendingCookieImport, for: profile.id)
+            }
+            do {
+                if isNew {
+                    try workspace.profiles.insert(profile)
+                } else {
+                    try workspace.profiles.update(profile)
+                }
+            } catch {
+                if pendingCookieImport != nil { try? workspace.pendingCookieImports.remove(for: profile.id) }
+                throw error
+            }
         }
         reload()
         if selectSavedProfile { selection = .profile(profile.id) }
@@ -705,13 +706,13 @@ final class ManagerModel: ObservableObject {
         let name = Profile.duplicateName(for: profile.name, existing: Set(profiles.map(\.name)))
         let copy = profile.duplicated(name: name)
         do {
-            try workspace.profiles.insert(copy)
+            let password = profile.privateProxy?.username == nil
+                ? nil : try credentials.password(forKey: ProfileProxy.credentialKey(for: profile.id))
+            try save(copy, isNew: true, privateProxyPassword: password)
         } catch {
             report(L10n.text("复制「%@」失败", profile.name), error)
             return nil
         }
-        reload()
-        selection = .profile(copy.id)
         return copy
     }
 
@@ -725,7 +726,11 @@ final class ManagerModel: ObservableObject {
                     defer { purging.remove(profile.id) }
                     try await DataStoreManager().removePersistentData(for: profile.id)
                 }
-                try workspace.profiles.delete(id: profile.id)
+                let key = ProfileProxy.credentialKey(for: profile.id)
+                let previous = profile.privateProxy == nil ? nil : try credentials.password(forKey: key)
+                try withProxyPassword(nil, previous: previous, key: key) {
+                    try workspace.profiles.delete(id: profile.id)
+                }
                 workspace.removeRunnerArtifacts(for: profile.id)
                 reload()
             } catch {
@@ -742,6 +747,7 @@ final class ManagerModel: ObservableObject {
             do {
                 try await DataStoreManager().removePersistentData(for: profile.id)
                 try? FileManager.default.removeItem(at: workspace.historyURL(for: profile.id))
+                try workspace.pendingCookieImports.remove(for: profile.id)
                 message = Message(title: L10n.text("已清理「%@」", profile.name), detail: L10n.text("Cookie、登录状态、本地存储、缓存和浏览历史都已删除，环境配置保留。"))
             } catch {
                 report(L10n.text("清理「%@」的数据失败", profile.name), error)

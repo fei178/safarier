@@ -187,6 +187,8 @@ enum DisplayText {
     /// 错误说明。订阅解析错误里可能带着整行链接（含密码），这里只显示协议名。
     static func describe(_ error: Error) -> String {
         switch error {
+        case is ProxyValidationError:
+            return L10n.text("请填写服务器地址和 1–65535 之间的端口。")
         case let error as ProfileValidationError:
             switch error {
             case .emptyName: return L10n.text("名称不能为空。")

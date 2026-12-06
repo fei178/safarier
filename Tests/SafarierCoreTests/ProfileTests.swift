@@ -92,6 +92,22 @@ final class ProfileTests: XCTestCase {
         XCTAssertNoThrow(try decoded.validate())
     }
 
+    func testPrivateProxyRoundTripsAndDuplicates() throws {
+        let proxy = ProfileProxy(kind: .httpConnect, host: "proxy.example.com", port: 8080, username: "user")
+        let profile = Profile(name: "Private", mode: .persistent, privateProxy: proxy)
+        XCTAssertEqual(profile.outbound, .privateProxy(proxy))
+        XCTAssertTrue(profile.hasOutboundProxy)
+        XCTAssertFalse(profile.requiresSingbox(hasUpstreamProxy: { _ in false }))
+        XCTAssertNoThrow(try profile.validate())
+
+        let data = try JSONEncoder().encode(profile)
+        XCTAssertEqual(try JSONDecoder().decode(Profile.self, from: data), profile)
+        let copy = profile.duplicated(name: "Private Copy")
+        XCTAssertNotEqual(copy.id, profile.id)
+        XCTAssertEqual(copy.privateProxy, proxy)
+        XCTAssertEqual(ProfileProxy.credentialKey(for: copy.id), "profile-proxy.\(copy.id.uuidString)")
+    }
+
     func testDuplicateNameAddsIncrementingSuffix() {
         XCTAssertEqual(Profile.duplicateName(for: "美国-工作", existing: []), "美国-工作 副本")
         XCTAssertEqual(Profile.duplicateName(for: "美国-工作", existing: ["美国-工作", "美国-工作 副本"]), "美国-工作 副本 2")

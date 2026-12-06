@@ -9,8 +9,8 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
         public var records: [Record]
     }
 
-    // 旧版不认识 upstream，却能把代理解码成单跳；只有代理文档支持版本 2。
-    public static var currentVersion: Int { Record.self == ProxySettings.self ? 2 : 1 }
+    // 旧版不认识链式代理与环境专属代理；其它记录仍使用版本 1。
+    public static var currentVersion: Int { Record.self == ProxySettings.self || Record.self == Profile.self ? 2 : 1 }
 
     public let fileURL: URL
     private let privateFile: Bool
@@ -33,15 +33,7 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
             withIntermediateDirectories: true
         )
         if privateFile {
-            // 先以 0600 创建临时文件再原子替换，避免首次保存时短暂暴露认证信息。
-            let temporary = fileURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            guard FileManager.default.createFile(atPath: temporary.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
-            guard rename(temporary.path, fileURL.path) == 0 else {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: fileURL.path])
-            }
+            try data.writePrivateFile(to: fileURL)
         } else {
             try data.write(to: fileURL, options: .atomic)
         }
@@ -52,9 +44,10 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
         // 用默认的参考日秒数（Double）：能精确往返。ISO 8601 会丢掉秒以下精度，读回的记录就不再相等。
         encoder.dateEncodingStrategy = .deferredToDate
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        // 含任一前置时，整个文件必须让旧版拒绝读取。无前置的代理仍保留旧版兼容性。
+        // 旧版忽略未知字段，含新代理配置时用文档版本阻止它误判出站方式。
         let hasUpstream = (records as? [ProxySettings])?.contains { $0.upstream != nil } == true
-        return try encoder.encode(Document(version: hasUpstream ? 2 : 1, records: records))
+        let hasPrivateProxy = (records as? [Profile])?.contains { $0.privateProxy != nil } == true
+        return try encoder.encode(Document(version: hasUpstream || hasPrivateProxy ? 2 : 1, records: records))
     }
 
     public static func decode(_ data: Data) throws -> [Record] {
@@ -69,6 +62,20 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
 
     public enum StoreError: Error, Equatable {
         case unsupportedVersion(Int)
+    }
+}
+
+extension Data {
+    func writePrivateFile(to fileURL: URL) throws {
+        // 先以 0600 创建临时文件再原子替换，避免首次保存时短暂暴露认证信息。
+        let temporary = fileURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard FileManager.default.createFile(atPath: temporary.path, contents: self, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        guard rename(temporary.path, fileURL.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: fileURL.path])
+        }
     }
 }
 

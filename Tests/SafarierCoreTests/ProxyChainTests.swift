@@ -58,14 +58,19 @@ final class ProxyChainTests: XCTestCase {
         XCTAssertEqual(try legacyRead(Data(contentsOf: file)).count, 2)
     }
 
-    func testVersionTwoIsAcceptedOnlyForProxiesAndFutureVersionsStillFail() throws {
+    func testVersionTwoSupportsPrivateProfilesAndFutureVersionsStillFail() throws {
         let proxies = try JSONEncoder().encode(JSONDocumentStore<ProxySettings>.Document(version: 3, records: []))
         XCTAssertThrowsError(try JSONDocumentStore<ProxySettings>.decode(proxies)) {
             XCTAssertEqual($0 as? JSONDocumentStore<ProxySettings>.StoreError, .unsupportedVersion(3))
         }
-        let profiles = try JSONEncoder().encode(JSONDocumentStore<Profile>.Document(version: 2, records: []))
-        XCTAssertThrowsError(try JSONDocumentStore<Profile>.decode(profiles)) {
-            XCTAssertEqual($0 as? JSONDocumentStore<Profile>.StoreError, .unsupportedVersion(2))
+        let privateProfile = Profile(name: "Private", mode: .persistent,
+                                     privateProxy: ProfileProxy(kind: .socks5, host: "proxy.example", port: 1080))
+        let profiles = try JSONDocumentStore<Profile>.encode([privateProfile])
+        XCTAssertEqual(try JSONDecoder().decode(JSONDocumentStore<Profile>.Document.self, from: profiles).version, 2)
+        XCTAssertEqual(try JSONDocumentStore<Profile>.decode(profiles), [privateProfile])
+        let futureProfiles = try JSONEncoder().encode(JSONDocumentStore<Profile>.Document(version: 3, records: []))
+        XCTAssertThrowsError(try JSONDocumentStore<Profile>.decode(futureProfiles)) {
+            XCTAssertEqual($0 as? JSONDocumentStore<Profile>.StoreError, .unsupportedVersion(3))
         }
         let unchanged = try JSONDecoder().decode(JSONDocumentStore<Profile>.Document.self,
                                                  from: JSONDocumentStore<Profile>.encode([]))

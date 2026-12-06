@@ -71,7 +71,7 @@ public struct WebViewConfigurationFactory {
     }
 
     /// - Parameters:
-    ///   - proxy: profile.proxyID 指向的代理；profile 没配代理时传 nil。
+    ///   - proxy: 已解析的共享代理或本地转发入口。环境专属代理从 profile 本身读取。
     ///   - processLanguages: Runner 进程实际生效的 AppleLanguages，用来判断 `-AppleLanguages` 有没有带进来。
     public func make(
         profile: Profile,
@@ -119,10 +119,13 @@ public struct WebViewConfigurationFactory {
             }
         }
 
-        if let proxyID = profile.proxyID {
-            guard let proxy else { throw WebViewConfigurationError.proxyNotFound(proxyID) }
+        if let proxyID = profile.privateProxy == nil ? profile.proxyID : profile.id {
+            guard let proxy = profile.privateProxy?.settings(for: profile.id) ?? proxy else {
+                throw WebViewConfigurationError.proxyNotFound(proxyID)
+            }
             guard proxy.id == proxyID else { throw WebViewConfigurationError.proxyMismatch(expected: proxyID, got: proxy.id) }
-            let password = proxy.username == nil ? nil : try credentials.password(forKey: proxy.credentialKey)
+            let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
+            let password = proxy.username == nil ? nil : try credentials.password(forKey: key)
             try ProxyConfigurationBuilder.apply(proxy, password: password, to: store)
             report.set(
                 .active(L10n.text("%@ %@:%lld（DNS/WebRTC 泄漏见 M0-3、M0-4）", proxy.kind.rawValue, proxy.host, proxy.port)),

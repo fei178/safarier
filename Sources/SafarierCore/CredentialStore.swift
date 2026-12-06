@@ -38,9 +38,11 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 /// 基于 macOS Keychain 的 generic password 实现。
 public struct KeychainCredentialStore: CredentialStore {
     private let service: String
+    private let deviceOnly: Bool
 
-    public init(service: String = "app.safarier.proxy") {
+    public init(service: String = "app.safarier.proxy", deviceOnly: Bool = false) {
         self.service = service
+        self.deviceOnly = deviceOnly
     }
 
     public func password(forKey key: String) throws -> String? {
@@ -66,10 +68,17 @@ public struct KeychainCredentialStore: CredentialStore {
         let query = baseQuery(forKey: key)
         let data = Data(password.utf8)
 
-        let updateStatus = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        var updateAttributes: [String: Any] = [kSecValueData as String: data]
+        if deviceOnly {
+            updateAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        }
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
         if updateStatus == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData as String] = data
+            if deviceOnly {
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            }
             let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
             guard addStatus == errSecSuccess else {
                 throw CredentialStoreError.keychain(addStatus)
@@ -88,12 +97,29 @@ public struct KeychainCredentialStore: CredentialStore {
         }
     }
 
+    /// 首次启动时，管理器和 CLI 同时创建身份也只保留第一份。
+    func insertPasswordIfMissing(_ password: String, forKey key: String) throws {
+        var query = baseQuery(forKey: key)
+        query[kSecValueData as String] = Data(password.utf8)
+        if deviceOnly {
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        }
+        let status = SecItemAdd(query as CFDictionary, nil)
+        guard status == errSecSuccess || status == errSecDuplicateItem else {
+            throw CredentialStoreError.keychain(status)
+        }
+    }
+
     private func baseQuery(forKey key: String) -> [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
+        if deviceOnly {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        return query
     }
 }
 

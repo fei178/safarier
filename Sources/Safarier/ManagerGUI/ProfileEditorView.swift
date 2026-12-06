@@ -26,6 +26,8 @@ struct ProfileEditorView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var showNodePicker = false
+    @State private var proxyTestTask: Task<Void, Never>?
+    @State private var proxyTestState: ManagerModel.ProxyTestState?
 
     private static let languagePresets: [(title: String, value: String)] = [
         ("英语（美国）", "en-US, en"),
@@ -90,23 +92,7 @@ struct ProfileEditorView: View {
                     case .custom:
                         CustomOutboundJSONEditor(json: $editor.values.customJSON)
                     case .proxy:
-                        Picker("代理", selection: $editor.values.proxyID) {
-                            Text("选择代理").tag(UUID?.none)
-                            ForEach(model.proxies) { proxy in
-                                Text(verbatim: "\(proxy.name) — \(DisplayText.proxyKind(proxy.kind)) \(proxy.host):\(proxy.port)")
-                                    .tag(UUID?.some(proxy.id))
-                            }
-                            if let proxyID = editor.values.proxyID, !model.proxies.contains(where: { $0.id == proxyID }) {
-                                Text(L10n.text("已被删除的代理（%@）", String(proxyID.uuidString.prefix(8)))).tag(UUID?.some(proxyID))
-                            }
-                        }
-                        if model.proxies.isEmpty {
-                            Text("还没有独立代理。请先在管理窗口左侧的「代理」中添加 HTTP 或 SOCKS5 代理。")
-                                .foregroundStyle(.secondary)
-                        }
-                        if let proxy = editor.values.proxyID.flatMap(model.proxy), proxy.upstream != nil {
-                            Text(model.connectionPath(proxy)).font(.caption).foregroundStyle(.secondary)
-                        }
+                        proxyEditor
                     case .node:
                         Picker("订阅", selection: $editor.values.subscriptionID) {
                             Text("选择订阅").tag(UUID?.none)
@@ -143,6 +129,10 @@ struct ProfileEditorView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                if !inline, original == nil {
+                    cookieImportSection
                 }
 
                 Section {
@@ -281,22 +271,6 @@ struct ProfileEditorView: View {
         .frame(width: inline ? nil : 580, height: inline ? nil : 600)
         .disabled(editor.isSaving)
         .interactiveDismissDisabled(editor.isSaving)
-        .toolbar {
-            if inline, let original {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button { model.duplicate(original) } label: {
-                        Label("复制环境", systemImage: "plus.square.on.square")
-                    }
-                    .help("复制环境（不复制网站数据）")
-                    .disabled(editor.hasChanges || editor.isSaving)
-                    Button { model.launch(original) } label: {
-                        Label("启动浏览器", systemImage: "play.fill")
-                    }
-                    .help(editor.hasChanges ? L10n.text("请先保存或还原修改") : L10n.text("启动浏览器"))
-                    .disabled(model.runState(original.id) != .stopped || editor.hasChanges || editor.isSaving)
-                }
-            }
-        }
         .onChange(of: [editor.values.name, editor.values.languages, editor.values.timeZone]) { editor.errorText = nil }
         .onChange(of: editor.values.startupTabs) { editor.errorText = nil }
         .onChange(of: editor.values.subscriptionID) {
@@ -342,6 +316,110 @@ struct ProfileEditorView: View {
         }
     }
 
+    private var proxyEditor: some View {
+        Group {
+            Picker("代理来源", selection: $editor.values.proxySource) {
+                Text("当前环境").tag(ProfileProxySource.currentEnvironment)
+                Text("已保存代理").tag(ProfileProxySource.saved)
+            }
+            .onChange(of: editor.values.proxySource) { clearPrivateProxyTest() }
+            .onChange(of: editor.values.proxyKind) { clearPrivateProxyTest() }
+            .onChange(of: editor.values.proxyAuthenticationEnabled) { clearPrivateProxyTest() }
+            .onChange(of: [editor.values.proxyHost, editor.values.proxyPort,
+                           editor.values.proxyUsername, editor.values.proxyPassword]) { clearPrivateProxyTest() }
+            .onDisappear { clearPrivateProxyTest() }
+            if editor.values.proxySource == .currentEnvironment {
+                Picker("协议", selection: $editor.values.proxyKind) {
+                    Text("SOCKS5").tag(ProxyKind.socks5)
+                    Text("HTTP CONNECT").tag(ProxyKind.httpConnect)
+                }
+                TextField("服务器", text: $editor.values.proxyHost,
+                          prompt: Text("主机名或 IP，也可粘贴完整代理连接"))
+                    .autocorrectionDisabled()
+                    .onChange(of: editor.values.proxyHost) { oldValue, newValue in
+                        if let parsed = ProxyStringParser.parseForAutoFill(oldValue: oldValue, newValue: newValue) {
+                            editor.values.applyProxyConnection(parsed)
+                        }
+                    }
+                TextField("端口", text: $editor.values.proxyPort)
+                    .autocorrectionDisabled()
+                Toggle("用户名和密码认证", isOn: $editor.values.proxyAuthenticationEnabled)
+                if editor.values.proxyAuthenticationEnabled {
+                    TextField("用户名", text: $editor.values.proxyUsername)
+                        .autocorrectionDisabled()
+                    SecureField("密码", text: $editor.values.proxyPassword,
+                                prompt: Text(canReuseProxyPassword ? L10n.text("留空保留原密码") : L10n.text("请输入密码")))
+                }
+                HStack {
+                    Button("检查代理") { testPrivateProxy() }
+                        .disabled(proxyTestTask != nil || editor.values.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if proxyTestTask != nil { ProgressView().controlSize(.small) }
+                    Spacer()
+                }
+                if case .success(let result) = proxyTestState {
+                    Label("HTTPS 连接成功", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    LabeledContent("出口 IP", value: result.exitIP)
+                    LabeledContent("请求耗时", value: L10n.text("%lld ms", Int(result.duration * 1000)))
+                }
+                if case .failure(let message) = proxyTestState {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+                Text("密码保存在钥匙串中。代理配置仅供当前环境使用。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                savedProxyPicker
+            }
+        }
+    }
+
+    private var canReuseProxyPassword: Bool {
+        guard let proxy = original?.privateProxy, proxy.username != nil else { return false }
+        return (try? editor.values.privateProxy()) == proxy
+    }
+
+    private var savedProxyPicker: some View {
+        Group {
+            Picker("代理", selection: $editor.values.proxyID) {
+                Text("选择代理").tag(UUID?.none)
+                ForEach(model.proxies) { proxy in
+                    Text(verbatim: "\(proxy.name) — \(DisplayText.proxyKind(proxy.kind)) \(proxy.host):\(proxy.port)")
+                        .tag(UUID?.some(proxy.id))
+                }
+                if let proxyID = editor.values.proxyID, !model.proxies.contains(where: { $0.id == proxyID }) {
+                    Text(L10n.text("已被删除的代理（%@）", String(proxyID.uuidString.prefix(8)))).tag(UUID?.some(proxyID))
+                }
+            }
+            if model.proxies.isEmpty {
+                Text("还没有已保存的代理。可切换到「当前环境」直接填写代理连接。")
+                    .foregroundStyle(.secondary)
+            }
+            if let proxy = editor.values.proxyID.flatMap(model.proxy), proxy.upstream != nil {
+                Text(model.connectionPath(proxy)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var cookieImportSection: some View {
+        Section {
+            TextField("Cookie 内容", text: $editor.values.cookieText,
+                      prompt: Text("粘贴 Cookie JSON、Netscape cookies.txt 或 Name=Value"), axis: .vertical)
+                .lineLimit(4...9)
+                .font(.system(.body, design: .monospaced))
+            if CookieImportParser.requiresDomain(editor.values.cookieText) {
+                TextField("目标域名", text: $editor.values.cookieDomain, prompt: Text("例如 .example.com"))
+                    .autocorrectionDisabled()
+            }
+        } header: {
+            Text("导入 Cookie")
+        } footer: {
+            Text("新环境首次启动时写入 Cookie。支持 AdsPower Cookie JSON、Netscape cookies.txt 和 Name=Value；Name=Value 格式需要填写目标域名。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onChange(of: editor.values.cookieText) { editor.errorText = nil }
+        .onChange(of: editor.values.cookieDomain) { editor.errorText = nil }
+    }
+
     private var selectedSubscription: Subscription? {
         editor.values.subscriptionID.flatMap(model.subscription)
     }
@@ -362,8 +440,33 @@ struct ProfileEditorView: View {
                 ? L10n.text("如果当前连不上本地网络，窗口会直接停止加载，不会偷偷切回代理软件。切换 Wi-Fi 或网线后，重启本环境即可生效。")
                 : L10n.text("不设置应用内代理；如果电脑开着代理软件或 VPN，这个窗口会跟着电脑一起走。")
         case .custom: return L10n.text("保存前使用 sing-box 校验，校验成功不代表节点可达。配置随环境保存，修改在下次启动时生效；本地入站和默认路由由应用管理。")
-        case .proxy: return L10n.text("在左侧「代理」中统一管理 HTTP / SOCKS5 代理和前置连接，供多个环境复用。已配置前置时使用完整两跳链路，修改后需重启环境。")
+        case .proxy: return L10n.text("可直接为当前环境填写 HTTP CONNECT 或 SOCKS5 代理，也可以选择已保存的代理。修改后需重启环境。")
         case .node: return L10n.text("启动时为这个环境单独起一个 sing-box，把节点转成本地 SOCKS5 交给 WebKit；节点连不上时页面加载失败，不会退回直连。节点按名字匹配，订阅刷新后仍然有效。")
+        }
+    }
+
+    private func clearPrivateProxyTest() {
+        proxyTestTask?.cancel()
+        proxyTestTask = nil
+        proxyTestState = nil
+    }
+
+    private func testPrivateProxy() {
+        let values = editor.values
+        let profileID = original?.id
+        proxyTestState = .running
+        proxyTestTask = Task { @MainActor in
+            let outcome: ManagerModel.ProxyTestState
+            do {
+                let proxy = try values.privateProxy()
+                let password = values.proxyPassword.isEmpty ? nil : values.proxyPassword
+                outcome = .success(try await model.testPrivateProxy(proxy, password: password, profileID: profileID))
+            } catch {
+                outcome = .failure(DisplayText.describe(error))
+            }
+            guard !Task.isCancelled else { return }
+            proxyTestState = outcome
+            proxyTestTask = nil
         }
     }
 

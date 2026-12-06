@@ -90,7 +90,11 @@ if [ "${1:-}" = "--info-plist" ]; then
   exit 0
 fi
 
-ARCHS_EXPECTED="arm64 x86_64"
+case "$TARGET_ARCH" in
+  universal) required_archs=(arm64 x86_64) ;;
+  arm64|x86_64) required_archs=("$TARGET_ARCH") ;;
+  *) echo "未知 SAFARIER_ARCH=$TARGET_ARCH（支持 universal、arm64、x86_64）" >&2; exit 1 ;;
+esac
 
 # lipo -archs 的输出同时有 arm64 和 x86_64。
 is_universal() {
@@ -113,8 +117,6 @@ for file in sing-box LICENSE COPYING SOURCE; do
     exit 1
   fi
 done
-is_universal "$SINGBOX_DIR/sing-box" \
-  || { echo "$SINGBOX_DIR/sing-box 不是 Universal（需要 $ARCHS_EXPECTED，实际：$(lipo -archs "$SINGBOX_DIR/sing-box" 2>/dev/null || echo 不是 Mach-O)）" >&2; exit 1; }
 # Hysteria2 requires QUIC; refuse stale helpers that would import successfully but fail at launch.
 if ! "$SINGBOX_DIR/sing-box" version | grep -q 'with_quic'; then
   echo "缺少 with_quic：请重新运行 scripts/build-singbox.sh 构建支持 Hysteria2 的引擎" >&2
@@ -131,34 +133,34 @@ fi
 for file in mieru LICENSE SOURCE; do
   [ -f "$MIERU_DIR/$file" ] || { echo "缺少 $MIERU_DIR/$file，请先运行 scripts/build-mieru.sh" >&2; exit 1; }
 done
-is_universal "$MIERU_DIR/mieru" || { echo "Mieru 需要 arm64 + x86_64 两个架构" >&2; exit 1; }
+for helper in "$SINGBOX_DIR/sing-box" "$MIERU_DIR/mieru"; do
+  lipo "$helper" -verify_arch "${required_archs[@]}" || { echo "$helper 缺少所需架构：${required_archs[*]}" >&2; exit 1; }
+done
 
-echo "==> swift build -c release --arch arm64 --arch x86_64"
-swift build -c release --arch arm64 --arch x86_64 --product Safarier
-BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/Safarier"
-is_universal "$BIN" || { echo "$BIN 不是 Universal：$(lipo -archs "$BIN")" >&2; exit 1; }
+BUILD_ARCHS=()
+for arch in "${required_archs[@]}"; do BUILD_ARCHS+=(--arch "$arch"); done
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+echo "==> swift build -c release ${BUILD_ARCHS[*]}"
+swift build -c release "${BUILD_ARCHS[@]}" --sdk "$SDK_PATH" \
+  -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION" --product Safarier
+BIN="$(swift build -c release "${BUILD_ARCHS[@]}" --show-bin-path)/Safarier"
 
 echo "==> 组装 $APP ($TARGET_ARCH)"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 mkdir -p "$APP/Contents/Helpers" "$APP/Contents/Resources/ThirdParty/sing-box"
 mkdir -p "$APP/Contents/Resources/ThirdParty/mieru"
-case "$TARGET_ARCH" in
-  universal)
-    cp "$BIN" "$APP/Contents/MacOS/Safarier"
-    cp "$SINGBOX_DIR/sing-box" "$APP/Contents/Helpers/sing-box"
-    cp "$MIERU_DIR/mieru" "$APP/Contents/Helpers/mieru"
-    ;;
-  arm64|x86_64)
-    lipo "$BIN" -thin "$TARGET_ARCH" -output "$APP/Contents/MacOS/Safarier"
-    lipo "$SINGBOX_DIR/sing-box" -thin "$TARGET_ARCH" -output "$APP/Contents/Helpers/sing-box"
-    lipo "$MIERU_DIR/mieru" -thin "$TARGET_ARCH" -output "$APP/Contents/Helpers/mieru"
-    ;;
-  *)
-    echo "未知 SAFARIER_ARCH=$TARGET_ARCH（支持 universal、arm64、x86_64）" >&2
-    exit 1
-    ;;
-esac
+copy_binary() {
+  if [ "$TARGET_ARCH" = universal ] || [ "$(lipo -archs "$1")" = "$TARGET_ARCH" ]; then
+    cp "$1" "$2"
+  else
+    lipo "$1" -thin "$TARGET_ARCH" -output "$2"
+  fi
+}
+copy_binary "$BIN" "$APP/Contents/MacOS/Safarier"
+copy_binary "$SINGBOX_DIR/sing-box" "$APP/Contents/Helpers/sing-box"
+copy_binary "$MIERU_DIR/mieru" "$APP/Contents/Helpers/mieru"
 chmod 755 "$APP/Contents/MacOS/Safarier" "$APP/Contents/Helpers/sing-box" "$APP/Contents/Helpers/mieru"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$SINGBOX_DIR/LICENSE" "$SINGBOX_DIR/COPYING" "$SINGBOX_DIR/SOURCE" "$APP/Contents/Resources/ThirdParty/sing-box/"
@@ -188,14 +190,12 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 write_info_plist "$APP/Contents/Info.plist"
 
-# Older updaters remove quarantine recursively before installing the bundle.
-chmod -R u+w "$APP"
-
 echo "==> ad-hoc 签名"
 # 由内向外签：先签里面的 sing-box，再签整个 App（App 的签名把它封进去）。不用 --deep，否则会把 sing-box 重签掉。
 codesign -s - --force --identifier sh.safarier.sing-box "$APP/Contents/Helpers/sing-box"
 codesign -s - --force --identifier sh.safarier.mieru "$APP/Contents/Helpers/mieru"
-codesign -s - --force "$APP"
+codesign -s - --force --identifier sh.safarier.app \
+  --requirements '=designated => identifier "sh.safarier.app"' "$APP"
 codesign --verify --deep --strict "$APP"
 for binary in "$APP/Contents/MacOS/Safarier" "$APP/Contents/Helpers/sing-box" "$APP/Contents/Helpers/mieru"; do
   if [ "$TARGET_ARCH" = "universal" ]; then

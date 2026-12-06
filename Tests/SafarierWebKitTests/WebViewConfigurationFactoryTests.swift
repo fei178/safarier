@@ -61,6 +61,23 @@ final class WebViewConfigurationFactoryTests: XCTestCase {
     }
 
     @MainActor
+    func testPrivateProfileProxyIsAppliedWithProfileCredential() throws {
+        let credentials = InMemoryCredentialStore()
+        let privateProxy = ProfileProxy(kind: .httpConnect, host: "proxy.example.com", port: 8443, username: "u")
+        let profile = Profile(name: "p", mode: .ephemeral, privateProxy: privateProxy)
+        try credentials.setPassword("secret", forKey: ProfileProxy.credentialKey(for: profile.id))
+
+        let output = try makeFactory(credentials: credentials).make(
+            profile: profile,
+            proxy: nil,
+            processLanguages: []
+        )
+
+        XCTAssertEqual(output.configuration.websiteDataStore.proxyConfigurations.count, 1)
+        guard case .active = output.report[.proxy] else { return XCTFail("proxy: \(output.report[.proxy])") }
+    }
+
+    @MainActor
     func testMissingOrMismatchedProxyFailsInsteadOfGoingDirect() {
         let proxy = ProxySettings(name: "x", kind: .socks5, host: "127.0.0.1", port: 20001)
         let profile = Profile(name: "p", mode: .ephemeral, proxyID: proxy.id)

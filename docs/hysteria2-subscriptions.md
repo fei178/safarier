@@ -8,7 +8,7 @@ Add the `hysteria2` node type using existing password, TLS, serverName and param
 
 Acceptance: sanitized block/flow YAML regression fixtures; mixed unsupported entries; malformed YAML, missing credentials and invalid ranges; generated sing-box config checks using the rebuilt engine; full Swift suite; fetch the reported subscription through the actual CLI in an isolated temporary workspace. Real proxy connectivity is a separate check and must not be inferred from import/config validation. Never commit the real subscription URL, credentials or server details.
 
-References: https://sing-box.sagernet.org/configuration/outbound/hysteria2/ and https://github.com/jpsim/Yams .
+References: https://sing-box.sagernet.org/configuration/outbound/hysteria2/ and the Yams dependency declared in [Package.swift](../Package.swift).
 
 ## Verification (2026-11-04)
 

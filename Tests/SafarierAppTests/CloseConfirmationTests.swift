@@ -4,7 +4,7 @@ import SafarierCore
 @testable import Safarier
 
 /// 关闭窗口 / 退出前的确认：`shouldConfirmBeforeClose` 的规则、确认框文字和按钮、「不再询问」和「关闭窗口前询问」开关，
-/// 以及 ⌘W / 红叉 / ⇧⌘W / ⌘Q 各条路径。代码直接调 window.close() 不经过确认（Agent、测试用）。
+/// 以及 ⌘W / 红叉 / ⇧⌘W / ⌘Q 各条路径。代码直接调 window.close() 不经过确认。
 @MainActor
 final class CloseConfirmationTests: XCTestCase {
     private var environment: TestBrowserEnvironment!
@@ -198,10 +198,10 @@ final class CloseConfirmationTests: XCTestCase {
     func testProgrammaticCloseNeverAsks() throws {
         let session = try environment.makeSession(mode: .persistent)
         let controller = session.openWindow(url: nil)
-        TestBrowserEnvironment.load(controller, url: url("https://agent.example.invalid/"), title: "Agent")
+        TestBrowserEnvironment.load(controller, url: url("https://example.invalid/"), title: "Example")
         controller.window.close()
         TestBrowserEnvironment.spin()
-        XCTAssertNil(controller.closeConfirmation, "Agent / 测试直接 close() 不弹确认")
+        XCTAssertNil(controller.closeConfirmation, "直接 close() 不弹确认")
         XCTAssertTrue(session.openControllers.isEmpty)
     }
 

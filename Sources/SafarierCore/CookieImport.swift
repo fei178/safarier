@@ -3,6 +3,7 @@ import Foundation
 public enum CookieImportFormat: Equatable, Sendable {
     case json
     case netscape
+    case nameValue
 }
 
 public struct CookieImportResult: Equatable, Sendable {
@@ -20,6 +21,8 @@ public struct CookieImportResult: Equatable, Sendable {
 public enum CookieImportError: Error, LocalizedError, Equatable {
     case emptyInput
     case invalidJSON(String)
+    case missingDomain
+    case invalidDomain
     case noValidCookies
 
     public var errorDescription: String? {
@@ -28,8 +31,12 @@ public enum CookieImportError: Error, LocalizedError, Equatable {
             return L10n.text("请粘贴 Cookie 内容或选择文件。")
         case .invalidJSON(let detail):
             return L10n.text("Cookie JSON 格式无效：%@", detail)
+        case .missingDomain:
+            return L10n.text("Name=Value 格式需要填写目标域名。")
+        case .invalidDomain:
+            return L10n.text("请输入网站域名，例如 .example.com。")
         case .noValidCookies:
-            return L10n.text("未解析到有效的 Cookie，请检查格式（支持 JSON 数组或 Netscape cookies.txt）。")
+            return L10n.text("未解析到有效的 Cookie，请检查格式。")
         }
     }
 }
@@ -37,15 +44,53 @@ public enum CookieImportError: Error, LocalizedError, Equatable {
 public enum CookieImportParser {
     private static let httpOnlyPropertyKey = HTTPCookiePropertyKey("HttpOnly")
 
-    /// 解析 JSON 数组（EditThisCookie / Cookie-Editor / AdsPower / Playwright）或 Netscape `cookies.txt`。
-    public static func parse(_ raw: String) throws -> CookieImportResult {
+    public static func requiresDomain(_ raw: String) -> Bool {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.contains("=") && !text.hasPrefix("[") && !text.hasPrefix("{")
+            && !text.hasPrefix("#") && !text.contains("\t")
+    }
+
+    /// 支持 JSON、Netscape cookies.txt 以及指定域名的 Name=Value。
+    public static func parse(_ raw: String, defaultDomain: String? = nil) throws -> CookieImportResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw CookieImportError.emptyInput }
 
         if trimmed.hasPrefix("[") || trimmed.hasPrefix("{") {
             return try parseJSON(trimmed)
         }
+        if requiresDomain(trimmed) {
+            let domain = defaultDomain?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return try parseNameValue(trimmed, domain: domain)
+        }
         return try parseNetscape(trimmed)
+    }
+
+    private static func parseNameValue(_ raw: String, domain: String) throws -> CookieImportResult {
+        guard !domain.isEmpty else { throw CookieImportError.missingDomain }
+        guard URLComponents(string: "http://" + domain)?.host == domain else {
+            throw CookieImportError.invalidDomain
+        }
+        let pairs = raw.components(separatedBy: .newlines)
+            .flatMap { $0.split(separator: ";", omittingEmptySubsequences: false).map(String.init) }
+        var cookies: [HTTPCookie] = []
+        var skipped = 0
+        for pair in pairs {
+            let item = pair.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let separator = item.firstIndex(of: "=") else {
+                if !item.isEmpty { skipped += 1 }
+                continue
+            }
+            let name = String(item[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(item[item.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  let cookie = HTTPCookie(properties: [.name: name, .value: value, .domain: domain, .path: "/"]) else {
+                skipped += 1
+                continue
+            }
+            cookies.append(cookie)
+        }
+        guard !cookies.isEmpty else { throw CookieImportError.noValidCookies }
+        return CookieImportResult(cookies: cookies, skippedCount: skipped, format: .nameValue)
     }
 
     private static func parseJSON(_ raw: String) throws -> CookieImportResult {

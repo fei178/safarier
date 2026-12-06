@@ -54,7 +54,7 @@ public enum ProxyStringParser {
         switch scheme {
         case "socks5", "socks5h", "socks":
             kind = .socks5
-        case "http", "https":
+        case "http":
             kind = .httpConnect
         default:
             return nil
@@ -97,7 +97,7 @@ public enum ProxyStringParser {
     }
 
     private static func parseColonDelimited(_ text: String) -> ParsedProxyString? {
-        if isBareIPv6(text) { return nil }
+        if isIPv6Host(text) { return nil }
         guard let (host, port, trailing) = parseHostPort(text) else { return nil }
         if trailing.isEmpty {
             return ParsedProxyString(host: host, port: port)
@@ -148,8 +148,11 @@ public enum ProxyStringParser {
         return port
     }
 
-    private static func isBareIPv6(_ text: String) -> Bool {
+    static func isIPv6Host(_ text: String) -> Bool {
+        var host = text[...]
+        if host.first == "[", host.last == "]" { host = host.dropFirst().dropLast() }
+        let address = String(host.prefix { $0 != "%" })
         var addr = in6_addr()
-        return text.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+        return inet_pton(AF_INET6, address, &addr) == 1
     }
 }

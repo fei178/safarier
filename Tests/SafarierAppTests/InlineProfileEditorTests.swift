@@ -138,6 +138,37 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertEqual(model.selection, .profile(profile.id))
     }
 
+    func testCreationStoresPrivateProxyCredentialAndStagesCookieImport() async throws {
+        let credentials = InMemoryCredentialStore()
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        let editor = ProfileEditorState(original: nil)
+        editor.values.name = "Isolated"
+        editor.values.mode = .ephemeral
+        editor.values.outboundKind = .proxy
+        editor.values.proxySource = .currentEnvironment
+        editor.values.proxyKind = .httpConnect
+        editor.values.proxyHost = "proxy.example.com"
+        editor.values.proxyPort = "8443"
+        editor.values.proxyAuthenticationEnabled = true
+        editor.values.proxyUsername = "proxy-user"
+        editor.values.proxyPassword = "proxy-secret"
+        editor.values.cookieText = #"[{"name":"session","value":"cookie-secret","domain":"example.com"}]"#
+
+        let saved = await editor.save(using: model, selectSavedProfile: true)
+
+        XCTAssertTrue(saved, editor.errorText ?? "profile save failed")
+        let profile = try XCTUnwrap(workspace.profiles.all().first)
+        XCTAssertEqual(profile.mode, .ephemeral)
+        XCTAssertEqual(profile.privateProxy, ProfileProxy(kind: .httpConnect, host: "proxy.example.com", port: 8443, username: "proxy-user"))
+        XCTAssertEqual(try credentials.password(forKey: ProfileProxy.credentialKey(for: profile.id)), "proxy-secret")
+        let metadata = try String(contentsOf: workspace.root.appendingPathComponent("profiles.json"), encoding: .utf8)
+        XCTAssertFalse(metadata.contains("proxy-secret"))
+        XCTAssertFalse(metadata.contains("cookie-secret"))
+        let pending = try XCTUnwrap(workspace.pendingCookieImports.load(for: profile.id))
+        XCTAssertEqual(pending.targetDomain, "")
+        XCTAssertEqual(try CookieImportParser.parse(pending.raw).cookies.map(\.name), ["session"])
+    }
+
     func testInlineEditPreservesChainedProxyAndConnectionPath() async throws {
         let entry = ProxySettings(name: "Entry", kind: .socks5, host: "192.0.2.1", port: 1080)
         let exit = ProxySettings(name: "Exit", kind: .httpConnect, host: "192.0.2.2", port: 8080, upstream: .proxy(entry.id))
@@ -372,6 +403,7 @@ final class InlineProfileEditorTests: XCTestCase {
         }
 
         editor.values.outboundKind = .proxy
+        editor.values.proxySource = .saved
         editor.values.proxyID = proxy.id
         let savedProxy = await editor.save(using: model, selectSavedProfile: false)
         XCTAssertTrue(savedProxy)

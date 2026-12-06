@@ -19,7 +19,6 @@ final class StartupBrowserTabsTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        session.stopAgentBridge()
         for controller in session.openControllers { controller.window.close() }
         session = nil
         try? FileManager.default.removeItem(at: root)
@@ -57,6 +56,25 @@ final class StartupBrowserTabsTests: XCTestCase {
         let secondURL = URL(string: "about:blank#immediate")!
         session.scheduleStart(urls: [secondURL], background: true)
         XCTAssertEqual(session.openControllers.count, 2)
+    }
+
+    func testFirstLaunchImportsPendingCookiesIntoTheEphemeralWindowStore() async throws {
+        let pending = session.workspace.pendingCookieImports
+        let id = session.profile.id
+        try pending.stage(PendingCookieImport(raw: "startup=first", targetDomain: "example.org"), for: id)
+
+        session.scheduleStart(urls: [], background: true)
+        session.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let deadline = Date().addingTimeInterval(8)
+        while session.openControllers.isEmpty, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let first = try XCTUnwrap(session.openControllers.first)
+        let store = first.webView.configuration.websiteDataStore
+        XCTAssertFalse(store.isPersistent)
+        let cookies = await store.httpCookieStore.allCookies()
+        XCTAssertEqual(cookies.first { $0.name == "startup" }?.value, "first")
+        XCTAssertNil(try pending.load(for: id))
     }
 
     /// `about:blank` 的片段在不同系统上写法不同：有的系统 `URL(string:)` 自己就写成 `about:blank%231`，

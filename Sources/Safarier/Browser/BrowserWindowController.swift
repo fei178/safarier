@@ -989,7 +989,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         }
     }
 
-    /// 用户关窗口 / 标签（红叉、⌘W、标签栏上的 ×）。代码直接调 close() 不经过这里（Agent、测试）。
+    /// 用户关窗口 / 标签（红叉、⌘W、标签栏上的 ×）。代码直接调 close() 不经过这里。
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         shouldClose(fromCloseButton: Self.isCloseButtonClick(NSApp.currentEvent, in: window))
     }

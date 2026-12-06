@@ -35,6 +35,8 @@ extension ManagerCLI {
             return subscription.nodes.contains { $0.name == name } ? "node:\(name)" : "missing-node:\(name)"
         case .proxy(let id):
             return proxies[id]?.name ?? "missing:\(id.uuidString.prefix(8))"
+        case .privateProxy(let proxy):
+            return "private:\(proxy.kind.rawValue):\(proxy.host):\(proxy.port)"
         case .direct(let bypass):
             return bypass ? "direct(local)" : "-"
         }
@@ -94,7 +96,7 @@ extension ManagerCLI {
         let bypassSystemProxy = args.flag("--bypass-system-proxy")
         let targetOutbound: Profile.Outbound
         switch parsedOutbound {
-        case .proxy, .subscriptionNode, .customSingbox:
+        case .proxy, .privateProxy, .subscriptionNode, .customSingbox:
             if bypassSystemProxy {
                 throw CLIError(L10n.text("--bypass-system-proxy 不能和 --proxy 或 --sub/--node 同时使用"))
             }
@@ -135,7 +137,8 @@ extension ManagerCLI {
     }
 
     /// 只改给出的字段；`none` 清空可选字段。模式（persistent/ephemeral）不能改，数据目录跟着 id 走。
-    static func updateProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
+    static func updateProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
+                              credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard var profile = try workspace.profiles.record(id: id) else { throw CLIError(L10n.text("找不到 profile %@", id.uuidString)) }
         let enableBypass = args.flag("--bypass-system-proxy")
@@ -157,13 +160,14 @@ extension ManagerCLI {
         if let raw = args.value("--notes") { profile.notes = raw }
 
         let hadProxy = profile.hasOutboundProxy
+        let hadPrivateCredentials = profile.privateProxy?.username != nil
         if args.value("--node") == "none", args.value("--sub") == nil, args.value("--proxy") == nil {
             // 只解绑订阅节点；独立代理（如果有）不动。
             profile.subscriptionID = nil
             profile.nodeName = nil
         } else if let parsedOutbound = try parseOutbound(workspace, args) {
             switch parsedOutbound {
-            case .proxy, .subscriptionNode, .customSingbox:
+            case .proxy, .privateProxy, .subscriptionNode, .customSingbox:
                 if enableBypass {
                     throw CLIError(L10n.text("--bypass-system-proxy 不能和 --proxy 或 --sub/--node 同时使用"))
                 }
@@ -189,7 +193,13 @@ extension ManagerCLI {
         try validateFollowProxy(for: profile)
         if let raw = args.value("--device") { profile.deviceModel = try parseDevice(raw) }
         if let spi = try args.spi() { profile.spi = spi }
-        try workspace.profiles.update(profile)
+        if hadPrivateCredentials, profile.privateProxy == nil {
+            try removingPrivatePassword(for: id, from: credentials) {
+                try workspace.profiles.update(profile)
+            }
+        } else {
+            try workspace.profiles.update(profile)
+        }
         if workspace.isRunning(id) {
             print(L10n.text("已更新 %@；它正在运行，重启后生效", profile.name))
         } else {
@@ -243,13 +253,29 @@ extension ManagerCLI {
     }
 
     /// 复制环境：设置全部照抄、换新 ID；不复制网站数据。
-    static func cloneProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
+    static func cloneProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
+                             credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard let source = try workspace.profiles.record(id: id) else { throw CLIError(L10n.text("找不到 profile %@", id.uuidString)) }
         let existing = Set(try workspace.profiles.all().map(\.name))
         let name = args.value("--name") ?? Profile.duplicateName(for: source.name, existing: existing)
         let copy = source.duplicated(name: name)
-        try workspace.profiles.insert(copy)
+        if source.privateProxy?.username != nil {
+            let sourceKey = ProfileProxy.credentialKey(for: source.id)
+            guard let password = try credentials.password(forKey: sourceKey), !password.isEmpty else {
+                throw CLIError(L10n.text("没有找到代理认证密码，请编辑代理并重新保存密码。"))
+            }
+            let targetKey = ProfileProxy.credentialKey(for: copy.id)
+            try credentials.setPassword(password, forKey: targetKey)
+            do {
+                try workspace.profiles.insert(copy)
+            } catch {
+                try credentials.removePassword(forKey: targetKey)
+                throw error
+            }
+        } else {
+            try workspace.profiles.insert(copy)
+        }
         print(copy.id.uuidString)
         print(L10n.text(
             "已复制「%@」为「%@」（%@，SPI %@，不含网站数据）",
@@ -261,7 +287,8 @@ extension ManagerCLI {
         return 0
     }
 
-    static func deleteProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
+    static func deleteProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
+                              credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard !workspace.isRunning(id) else {
             throw CLIError(L10n.text("profile %@ 正在运行，先关掉它的窗口", id.uuidString))
@@ -274,7 +301,13 @@ extension ManagerCLI {
                 try await DataStoreManager().removePersistentData(for: id)
             }
         }
-        try workspace.profiles.delete(id: id)
+        if profile.privateProxy?.username != nil {
+            try removingPrivatePassword(for: id, from: credentials) {
+                try workspace.profiles.delete(id: id)
+            }
+        } else {
+            try workspace.profiles.delete(id: id)
+        }
         workspace.removeRunnerArtifacts(for: id)
         if purge {
             print(L10n.text("已删除 %@，并清除了它的网站数据", profile.name))
@@ -282,5 +315,21 @@ extension ManagerCLI {
             print(L10n.text("已删除 %@", profile.name))
         }
         return 0
+    }
+
+    private static func removingPrivatePassword(for id: UUID, from credentials: any CredentialStore,
+                                                write: () throws -> Void) throws {
+        let key = ProfileProxy.credentialKey(for: id)
+        guard let previous = try credentials.password(forKey: key) else {
+            try write()
+            return
+        }
+        try credentials.removePassword(forKey: key)
+        do {
+            try write()
+        } catch {
+            try credentials.setPassword(previous, forKey: key)
+            throw error
+        }
     }
 }

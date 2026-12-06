@@ -75,6 +75,10 @@ public final class StartPageStore {
             let retiredURL = URL(string: "https://" + retiredHost)!
             var hasReplacement = decoded.favorites.contains { Self.sameSite($0.url, Self.ipCheckFavorite.url) }
             settings.favorites = decoded.favorites.compactMap { favorite in
+                // 旧版内置收藏的专属图标和底色；用户添加的收藏使用站名首字。
+                if favorite.symbol == "chevron.left.forwardslash.chevron.right", favorite.background == "#24292F" {
+                    return nil
+                }
                 guard Self.sameSite(favorite.url, retiredURL) else { return favorite }
                 guard !hasReplacement else { return nil }
                 hasReplacement = true
@@ -158,7 +162,7 @@ public final class StartPageStore {
         return StartPageFavorite(title: title, url: url, glyph: glyph, background: palette[Int(hash % UInt32(palette.count))], foreground: "#FFFFFF")
     }
 
-    /// 默认的 16 个常用站点（8 列 × 2 行）。
+    /// 起始页默认的常用站点。
     public nonisolated static let defaultFavorites: [StartPageFavorite] = [
         favorite("Apple", "https://www.apple.com", symbol: "apple.logo", background: "#F2F2F7", foreground: "#1D1D1F"),
         favorite("iCloud", "https://www.icloud.com", symbol: "icloud.fill", background: "#FFFFFF", foreground: "#3B82F6"),
@@ -166,7 +170,6 @@ public final class StartPageStore {
         favorite("YouTube", "https://www.youtube.com", symbol: "play.fill", background: "#FF0033", foreground: "#FFFFFF"),
         favorite("ChatGPT", "https://chatgpt.com", symbol: "sparkle", background: "#ECECF1", foreground: "#0D0D0D"),
         favorite("Claude", "https://claude.ai", symbol: "asterisk", background: "#C96442", foreground: "#FFFFFF"),
-        favorite("GitHub", "https://github.com", symbol: "chevron.left.forwardslash.chevron.right", background: "#24292F", foreground: "#FFFFFF"),
         favorite("X", "https://x.com", glyph: "X", background: "#000000", foreground: "#FFFFFF"),
         favorite("Wikipedia", "https://www.wikipedia.org", glyph: "W", design: "serif", background: "#FFFFFF", foreground: "#000000"),
         ipCheckFavorite,

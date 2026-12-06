@@ -5,6 +5,29 @@ public enum ProxyKind: String, Codable, Sendable, CaseIterable {
     case httpConnect
 }
 
+/// 随环境保存的单跳代理配置，不包含密码。
+public struct ProfileProxy: Codable, Equatable, Sendable {
+    public var kind: ProxyKind
+    public var host: String
+    public var port: Int
+    public var username: String?
+
+    public init(kind: ProxyKind, host: String, port: Int, username: String? = nil) {
+        self.kind = kind
+        self.host = host
+        self.port = port
+        self.username = username
+    }
+
+    public func settings(for profileID: UUID) -> ProxySettings {
+        ProxySettings(id: profileID, name: host, kind: kind, host: host, port: port, username: username)
+    }
+
+    public static func credentialKey(for profileID: UUID) -> String {
+        "profile-proxy." + profileID.uuidString
+    }
+}
+
 /// 出口代理的前置连接。已保存代理按 ID 引用，订阅节点按名字匹配刷新后的记录。
 public enum ProxyUpstream: Codable, Equatable, Sendable {
     case proxy(UUID)
@@ -71,7 +94,8 @@ public struct ProxySettings: Codable, Equatable, Identifiable, Sendable {
         if host.isEmpty {
             throw ProxyValidationError.emptyHost
         }
-        if host.contains(where: { $0.isWhitespace }) || host.contains("://") || host.contains("/") {
+        if host.contains(where: { $0.isWhitespace || "/@：".contains($0) })
+            || (host.contains(":") && !ProxyStringParser.isIPv6Host(host)) {
             throw ProxyValidationError.invalidHost(host)
         }
         guard (1...65535).contains(port) else {

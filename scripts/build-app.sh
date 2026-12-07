@@ -134,7 +134,9 @@ for file in mieru LICENSE SOURCE; do
   [ -f "$MIERU_DIR/$file" ] || { echo "缺少 $MIERU_DIR/$file，请先运行 scripts/build-mieru.sh" >&2; exit 1; }
 done
 for helper in "$SINGBOX_DIR/sing-box" "$MIERU_DIR/mieru"; do
-  lipo "$helper" -verify_arch "${required_archs[@]}" || { echo "$helper 缺少所需架构：${required_archs[*]}" >&2; exit 1; }
+  for arch in "${required_archs[@]}"; do
+    lipo "$helper" -verify_arch "$arch" || { echo "$helper 缺少所需架构：$arch" >&2; exit 1; }
+  done
 done
 
 BUILD_ARCHS=()

@@ -11,6 +11,9 @@ struct ProfileDetailView: View {
         ProfileEditorView(model: model, original: profile, inline: true)
             .id(profile.id)
             .navigationTitle(profile.name)
+            .toolbar {
+                Button("编辑环境…") { model.sheet = .editProfile(profile) }
+            }
             .navigationSubtitle(model.runState(profile.id) == .running ? L10n.text("运行中") : DisplayText.mode(profile.mode))
     }
 }

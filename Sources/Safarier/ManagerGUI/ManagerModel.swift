@@ -48,6 +48,7 @@ final class ManagerModel: ObservableObject {
 
     enum Sheet: Identifiable {
         case newProfile
+        case editProfile(Profile)
         case newSubscription
         case renameSubscription(Subscription)
         case newProxy
@@ -57,6 +58,7 @@ final class ManagerModel: ObservableObject {
         var id: String {
             switch self {
             case .newProfile: return "new-profile"
+            case .editProfile(let profile): return "edit-profile-\(profile.id.uuidString)"
             case .newSubscription: return "new-subscription"
             case .renameSubscription(let subscription): return "rename-subscription-\(subscription.id.uuidString)"
             case .newProxy: return "new-proxy"
@@ -664,6 +666,10 @@ final class ManagerModel: ObservableObject {
         }
         try save(checkedProfile, isNew: isNew, selectSavedProfile: selectSavedProfile,
                  privateProxyPassword: privateProxyPassword, pendingCookieImport: pendingCookieImport)
+        if let expectedProfile, let saved = self.profile(expectedProfile.id) {
+            // 弹窗保存后，详情页原有的草稿也已提交。详情页自身保存时由编辑器更新。
+            profileEditors[saved.id]?.reset(to: saved)
+        }
     }
 
     func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true,

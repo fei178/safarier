@@ -46,10 +46,11 @@ struct ProfileEditorView: View {
     init(model: ManagerModel, original: Profile?, inline: Bool = false) {
         self.model = model
         self.inline = inline
-        if inline, let original {
-            _editor = StateObject(wrappedValue: model.editor(for: original))
+        if let original {
+            let detailDraft = model.editor(for: original)
+            _editor = StateObject(wrappedValue: inline ? detailDraft : detailDraft.copyForEditing())
         } else {
-            _editor = StateObject(wrappedValue: ProfileEditorState(original: original))
+            _editor = StateObject(wrappedValue: ProfileEditorState(original: nil))
         }
     }
 
@@ -264,7 +265,7 @@ struct ProfileEditorView: View {
                 }
                 Button(original == nil ? L10n.text("创建") : L10n.text("保存")) { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (inline && !editor.hasChanges))
+                    .disabled(editor.values.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !editor.hasChanges)
             }
             .padding(16)
         }
@@ -517,7 +518,7 @@ struct ProfileEditorView: View {
 
     private func save() {
         Task { @MainActor in
-            if await editor.save(using: model, selectSavedProfile: !inline), !inline { dismiss() }
+            if await editor.save(using: model, selectSavedProfile: original == nil), !inline { dismiss() }
         }
     }
 

@@ -55,6 +55,35 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertFalse(editor.isSaving)
     }
 
+    func testEditSheetCancelAndSaveWithPendingDetailChanges() async throws {
+        let original = try insert("Original")
+        let other = try insert("Other")
+        let model = ManagerModel(workspace: workspace)
+        model.selection = .profile(other.id)
+        let detail = model.editor(for: original)
+        detail.values.notes = "From detail"
+
+        let cancelled = detail.copyForEditing()
+        cancelled.values.name = "Cancelled"
+        XCTAssertEqual(detail.values.name, original.name)
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
+
+        let sheet = detail.copyForEditing()
+        XCTAssertEqual(sheet.values.notes, "From detail")
+        sheet.values.name = "Renamed"
+        let saved = await sheet.save(using: model, selectSavedProfile: false)
+        XCTAssertTrue(saved, sheet.errorText ?? "")
+        var expected = original
+        expected.name = "Renamed"
+        expected.notes = "From detail"
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), expected)
+        XCTAssertEqual(detail.original, expected)
+        XCTAssertEqual(detail.values.name, "Renamed")
+        XCTAssertFalse(detail.hasChanges)
+        XCTAssertEqual(model.selection, .profile(other.id))
+        XCTAssertEqual(try workspace.profiles.record(id: other.id), other)
+    }
+
     func testInvalidInputStaysInDraftAndResetUsesLatestRecord() async throws {
         let original = try insert("Original")
         let model = ManagerModel(workspace: workspace)

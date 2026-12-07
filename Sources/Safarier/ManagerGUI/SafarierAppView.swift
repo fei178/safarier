@@ -15,6 +15,7 @@ struct SafarierAppView: View {
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .newProfile: ProfileEditorView(model: model, original: nil)
+            case .editProfile(let profile): ProfileEditorView(model: model, original: profile)
             case .newSubscription: SubscriptionEditorView(model: model)
             case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
             case .newProxy: ProxyEditorView(model: model, original: nil)
@@ -219,6 +220,7 @@ struct ManagerSidebar: View {
             Button("启动浏览器") { model.launch(profile) }
                 .disabled(state != .stopped)
         }
+        Button("编辑环境…") { model.sheet = .editProfile(profile) }
         Button("复制环境") { model.duplicate(profile) }
         Button("导入 Cookie…") { model.sheet = .importCookies(profile) }
             .disabled(profile.mode == .ephemeral || state != .stopped)

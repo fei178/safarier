@@ -178,6 +178,14 @@ final class ProfileEditorState: ObservableObject {
         values = ProfileEditorValues(original: original)
     }
 
+    func copyForEditing() -> ProfileEditorState {
+        let draft = ProfileEditorState(original: original)
+        draft.values = values
+        draft.userToggledWebRTC = userToggledWebRTC
+        draft.errorText = errorText
+        return draft
+    }
+
     var hasChanges: Bool {
         guard let original else { return true }
         return (try? values.profile(original: original)) != original

@@ -1,21 +1,19 @@
 import SwiftUI
 import SafarierCore
 
-/// 管理窗口：左边环境、代理和订阅列表，右边详情。
+/// 管理器的模块导航、工作区和共享弹窗。
 struct SafarierAppView: View {
     @ObservedObject var model: ManagerModel
 
     var body: some View {
         NavigationSplitView {
             ManagerSidebar(model: model)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 270, max: 360)
+                .navigationSplitViewColumnWidth(min: 160, ideal: 178, max: 220)
         } detail: {
             detail
         }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
-            case .newProfile: ProfileEditorView(model: model, original: nil)
-            case .editProfile(let profile): ProfileEditorView(model: model, original: profile)
             case .newSubscription: SubscriptionEditorView(model: model)
             case .renameSubscription(let subscription): SubscriptionRenameView(model: model, subscription: subscription)
             case .newProxy: ProxyEditorView(model: model, original: nil)
@@ -43,43 +41,72 @@ struct SafarierAppView: View {
     @ViewBuilder
     private var detail: some View {
         switch model.selection {
-        case .proxy(let id):
-            if let proxy = model.proxy(id) {
-                ProxyDetailView(model: model, proxy: proxy)
-            } else {
-                placeholder
-            }
+        case .bulkProfiles:
+            BulkProfileCreationView(model: model, batch: model.bulkProfiles, editor: model.bulkProfiles.editor)
+        case .newProfile:
+            ProfileEditorView(model: model, editor: model.newProfileEditor).id("new-profile")
         case .profile(let id):
             if let profile = model.profile(id) {
-                ProfileDetailView(model: model, profile: profile)
-            } else {
-                placeholder
+                ProfileEditorView(model: model, editor: model.editor(for: profile)).id(id)
+            }
+        case .proxy(let id):
+            if let proxy = model.proxy(id) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Button { model.selection = .proxies } label: { Label("代理管理", systemImage: "chevron.left") }
+                        .buttonStyle(.borderless).padding()
+                    ProxyDetailView(model: model, proxy: proxy)
+                }
             }
         case .subscription(let id):
             if let subscription = model.subscription(id) {
-                SubscriptionDetailView(model: model, subscription: subscription)
-            } else {
-                placeholder
+                VStack(alignment: .leading, spacing: 0) {
+                    Button { model.selection = .subscriptions } label: { Label("订阅管理", systemImage: "chevron.left") }
+                        .buttonStyle(.borderless).padding()
+                    SubscriptionDetailView(model: model, subscription: subscription)
+                }
             }
+        case .proxies, .subscriptions:
+            resourceList
         case nil:
-            placeholder
+            ProfileManagementView(model: model)
         }
     }
 
-    @ViewBuilder
-    private var placeholder: some View {
-        if model.profiles.isEmpty {
-            ContentUnavailableView {
-                Label("还没有环境", systemImage: "square.stack.3d.up")
-            } description: {
-                Text("每个环境有独立的 Cookie、存储、语言、时区和代理，在自己的窗口里运行。")
-            } actions: {
-                Button("新建环境…") { model.sheet = .newProfile }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+    private var resourceList: some View {
+        let proxies = model.selection == .proxies
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(proxies ? L10n.text("代理管理") : L10n.text("订阅管理")).font(.title2.bold())
+                Spacer()
+                Button(proxies ? L10n.text("添加代理…") : L10n.text("添加订阅…")) {
+                    model.sheet = proxies ? .newProxy : .newSubscription
+                }
+                .buttonStyle(.borderedProminent)
             }
-        } else {
-            ContentUnavailableView("选择环境、代理或订阅", systemImage: "sidebar.left", description: Text("在左侧列表里选择要查看的项目。"))
+            .padding(20)
+            Divider()
+            List {
+                if proxies {
+                    ForEach(model.proxies) { proxy in
+                        Button { model.selection = .proxy(proxy.id) } label: {
+                            ProxyRow(proxy: proxy, testState: model.proxyTests[proxy.id])
+                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }
+                    }
+                } else {
+                    ForEach(model.subscriptions) { subscription in
+                        Button { model.selection = .subscription(subscription.id) } label: {
+                            SubscriptionRow(subscription: subscription, refreshing: model.refreshing.contains(subscription.id))
+                                .contentShape(Rectangle())
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .overlay {
+                if proxies && model.proxies.isEmpty { ContentUnavailableView("还没有代理", systemImage: "network") }
+                if !proxies && model.subscriptions.isEmpty { ContentUnavailableView("还没有订阅", systemImage: "antenna.radiowaves.left.and.right") }
+            }
         }
     }
 
@@ -140,135 +167,49 @@ struct ManagerSidebar: View {
     @ObservedObject var model: ManagerModel
 
     var body: some View {
-        List(selection: $model.selection) {
-            Section("环境") {
-                ForEach(model.profiles) { profile in
-                    ProfileRow(profile: profile, proxy: model.proxyBinding(for: profile), state: model.runState(profile.id))
-                        .tag(ManagerModel.Selection.profile(profile.id))
-                        .contextMenu { profileMenu(profile) }
-                }
-                if model.profiles.isEmpty {
-                    Text("还没有环境").foregroundStyle(.tertiary)
-                }
-            }
-            Section("代理") {
-                ForEach(model.proxies) { proxy in
-                    ProxyRow(proxy: proxy, testState: model.proxyTests[proxy.id])
-                        .tag(ManagerModel.Selection.proxy(proxy.id))
-                        .contextMenu {
-                            Button("编辑代理…") { model.sheet = .editProxy(proxy) }
-                            Button("删除代理…", role: .destructive) { model.confirmation = .deleteProxy(proxy) }
-                                .disabled(!model.profiles(using: proxy).isEmpty || !model.proxies(using: proxy).isEmpty)
-                        }
-                }
-                if model.proxies.isEmpty { Text("还没有代理").foregroundStyle(.tertiary) }
-                Button { model.sheet = .newProxy } label: {
-                    Label("添加代理…", systemImage: "plus")
-                        .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 1) {
+                Button { model.selection = .newProfile } label: {
+                    Label("新建环境", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 32)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-            }
-            Section("订阅") {
-                ForEach(model.subscriptions) { subscription in
-                    SubscriptionRow(subscription: subscription, refreshing: model.refreshing.contains(subscription.id))
-                        .tag(ManagerModel.Selection.subscription(subscription.id))
-                        .contextMenu {
-                            Button("刷新订阅") { model.refresh(subscription) }
-                            Button("重命名订阅…") { model.sheet = .renameSubscription(subscription) }
-                            Divider()
-                            Button("删除订阅…", role: .destructive) { model.confirmation = .deleteSubscription(subscription) }
-                        }
+                Divider().frame(height: 20).overlay(.white.opacity(0.35))
+                Button { model.selection = .bulkProfiles } label: {
+                    Image(systemName: "chevron.down").frame(width: 30, height: 32).contentShape(Rectangle())
                 }
-                if model.subscriptions.isEmpty {
-                    Text("还没有订阅").foregroundStyle(.tertiary)
-                }
+                .help("批量创建环境").accessibilityLabel("批量创建环境")
             }
+            .buttonStyle(.plain).foregroundStyle(.white)
+            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
+            .padding(.bottom, 16)
+            navigation("环境管理", icon: "rectangle.stack", target: nil, active: isProfilePage)
+            navigation("代理管理", icon: "network", target: .proxies, active: isProxyPage)
+            navigation("订阅管理", icon: "antenna.radiowaves.left.and.right", target: .subscriptions,
+                       active: !isProfilePage && !isProxyPage)
+            Spacer()
         }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                Divider()
-                HStack(spacing: 12) {
-                    // 英文文案比中文长：缩一点字宽，别在侧边栏底栏折成两行。
-                    Button { model.sheet = .newProfile } label: {
-                        Label("新建环境", systemImage: "plus")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    Button { model.sheet = .newSubscription } label: {
-                        Label("添加订阅", systemImage: "plus")
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .buttonStyle(.borderless)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-            }
-        }
+        .padding(12)
+        .navigationTitle("Safarier")
     }
 
-    @ViewBuilder
-    private func profileMenu(_ profile: Profile) -> some View {
-        let state = model.runState(profile.id)
-        if state == .running {
-            Button("切换到窗口") { model.bringToFront(profile) }
-            Button("结束运行") { model.stop(profile) }
-        } else {
-            Button("启动浏览器") { model.launch(profile) }
-                .disabled(state != .stopped)
-        }
-        Button("编辑环境…") { model.sheet = .editProfile(profile) }
-        Button("复制环境") { model.duplicate(profile) }
-        Button("导入 Cookie…") { model.sheet = .importCookies(profile) }
-            .disabled(profile.mode == .ephemeral || state != .stopped)
-        Divider()
-        Button("清理沙盒数据…") { model.confirmation = .purgeProfile(profile) }
-            .disabled(profile.mode == .ephemeral || state != .stopped)
-        Button("删除环境…", role: .destructive) { model.confirmation = .deleteProfile(profile) }
-            .disabled(state != .stopped)
-    }
-}
-
-struct ProfileRow: View {
-    let profile: Profile
-    let proxy: ProxyBinding
-    let state: RunState
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ProfileAvatar(profile: profile, size: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(profile.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    ModeBadge(mode: profile.mode)
-                    RunStateDot(state: state)
-                }
-                HStack(spacing: 10) {
-                    Label(DisplayText.proxyName(proxy), systemImage: proxySymbol)
-                    Label(DisplayText.shortTimeZone(of: profile), systemImage: "clock")
-                }
-                .labelStyle(CompactLabelStyle())
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-        }
-        .padding(.vertical, 3)
+    private var isProfilePage: Bool {
+        switch model.selection { case nil, .profile, .newProfile, .bulkProfiles: return true; default: return false }
     }
 
-    private var proxySymbol: String {
-        switch proxy {
-        case .direct: return "arrow.up.right"
-        case .localDirect: return "laptopcomputer"
-        case .proxy, .custom: return "network"
-        case .node: return "antenna.radiowaves.left.and.right"
-        case .missing, .missingNode: return "exclamationmark.triangle"
+    private var isProxyPage: Bool {
+        switch model.selection { case .proxies, .proxy: return true; default: return false }
+    }
+
+    private func navigation(_ title: LocalizedStringKey, icon: String, target: ManagerModel.Selection?, active: Bool) -> some View {
+        Button { model.selection = target } label: {
+            Label(title, systemImage: icon)
+                .fontWeight(active ? .semibold : .regular)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -300,50 +241,17 @@ struct SubscriptionRow: View {
 
 // MARK: - 小部件
 
-/// 名字首字母 + 按 id 固定的颜色，方便在多个窗口之间认出同一个环境。
-struct ProfileAvatar: View {
-    let profile: Profile
-    let size: CGFloat
-
-    private static let palette: [Color] = [.blue, .purple, .pink, .orange, .teal, .green, .indigo, .mint, .brown]
-
-    var body: some View {
-        let color = Self.palette[Int(profile.id.uuid.0) % Self.palette.count]
-        Text(profile.name.first.map { String($0).uppercased() } ?? "?")
-            .font(.system(size: size * 0.48, weight: .semibold, design: .rounded))
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(RoundedRectangle(cornerRadius: size * 0.24).fill(color.gradient))
-    }
-}
-
 struct ModeBadge: View {
     let mode: ProfileMode
-    var large = false
 
     var body: some View {
         let color: Color = mode == .persistent ? .blue : .orange
         Text(DisplayText.mode(mode))
-            .font(large ? .callout.weight(.semibold) : .caption2.weight(.semibold))
-            .padding(.horizontal, large ? 8 : 5)
-            .padding(.vertical, large ? 2 : 1)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
             .foregroundStyle(color)
             .background(Capsule().fill(color.opacity(0.15)))
-    }
-}
-
-struct RunStateDot: View {
-    let state: RunState
-
-    var body: some View {
-        switch state {
-        case .stopped:
-            EmptyView()
-        case .starting:
-            Circle().fill(.orange).frame(width: 7, height: 7).help("正在启动")
-        case .running:
-            Circle().fill(.green).frame(width: 7, height: 7).help("运行中")
-        }
     }
 }
 

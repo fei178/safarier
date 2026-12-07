@@ -117,6 +117,14 @@ enum SPIRuntimeBridge {
         return result(SFRCallWithDataCompletion(target, selector, { data, error in completion(data, error) }, &detail), detail) { () }
     }
 
+    static func callWithVoidCompletion(_ selector: String, on target: NSObject) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var detail: NSString?
+            let status = SFRCallWithVoidCompletion(target, selector, { continuation.resume() }, &detail)
+            if case .failure(let error) = result(status, detail, { () }) { continuation.resume(throwing: error) }
+        }
+    }
+
     static func newInstance(className: String) -> Result<NSObject, SPICallFailure> {
         var instance: AnyObject?
         var detail: NSString?

@@ -44,6 +44,19 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
         }
     }
 
+    /// 批量创建共用一次文件锁和原子替换；任一记录无效时整组都不写入。
+    public func insert(contentsOf additions: [Record]) throws {
+        guard !additions.isEmpty else { return }
+        for record in additions { try record.validate() }
+        try mutate { records in
+            var ids = Set(records.map(\.id))
+            for record in additions {
+                guard ids.insert(record.id).inserted else { throw RepositoryError.duplicateID(record.id) }
+            }
+            records.append(contentsOf: additions)
+        }
+    }
+
     public func update(_ record: Record, check: ([Record]) throws -> Void = { _ in }) throws {
         try record.validate()
         try mutate { records in
@@ -71,19 +84,22 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
     }
 
     @discardableResult
-    public func delete(id: UUID, check: ([Record]) throws -> Void = { _ in }) throws -> Record {
-        try mutate { records in
-            guard let index = records.firstIndex(where: { $0.id == id }) else {
-                throw RepositoryError.notFound(id)
-            }
-            try check(records)
-            return records.remove(at: index)
+    public func delete(id: UUID, credentials: any CredentialStore = KeychainCredentialStore(), check: ([Record]) throws -> Void = { _ in }) throws -> Record {
+        try mutateDocument(credentials: credentials) { document in
+            guard let index = document.records.firstIndex(where: { $0.id == id }) else { throw RepositoryError.notFound(id) }
+            try check(document.records)
+            return document.records.remove(at: index)
         }
     }
 
     /// 在同一把文件锁内完成读取、修改和保存；修改失败不写回。
     /// JSON 原子替换会改变 inode，因此锁独立文件，且不在解锁后删除它。
     private func mutate<T>(_ body: (inout [Record]) throws -> T) throws -> T {
+        try mutateDocument { try body(&$0.records) }
+    }
+
+    func mutateDocument<T>(secrets: [UUID: String] = [:], credentials: any CredentialStore = KeychainCredentialStore(),
+                           _ body: (inout JSONDocumentStore<Record>.Document) throws -> T) throws -> T {
         try locked {
             let url = store.fileURL.appendingPathExtension("lock")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -95,10 +111,59 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
             }
             defer { flock(fd, LOCK_UN) }
-            var records = try store.load()
-            let result = try body(&records)
-            try store.save(records)
+            var document = try store.loadDocument()
+            // 旧环境先按原始创建次序补号，即使本次操作是删除也保留已分配的最高号。
+            if Record.self == Profile.self, document.profileNumbers == nil, let legacy = document.records as? [Profile] {
+                document.profileNumbers = try ProfileNumbers(existing: legacy)
+            }
+            let previousRefs = Self.accountReferences(in: document.records)
+            let result = try body(&document)
+            if Record.self == Profile.self, let profiles = document.records as? [Profile] {
+                try (document.organization ?? .init()).validate(profiles: profiles)
+                try document.profileNumbers?.assign(to: profiles)
+                if let lastIPs = document.lastIPs {
+                    let ids = Set(profiles.map { $0.id.uuidString })
+                    document.lastIPs = lastIPs.filter { ids.contains($0.key) }
+                }
+            }
+            let nextRefs = Self.accountReferences(in: document.records)
+            try commitAccounts(previous: previousRefs, next: nextRefs, secrets: secrets, credentials: credentials) {
+                try store.save(document.records, profileNumbers: document.profileNumbers, organization: document.organization, lastIPs: document.lastIPs)
+            }
             return result
+        }
+    }
+
+    private static func accountReferences(in records: [Record]) -> Set<UUID> {
+        guard let profiles = records as? [Profile] else { return [] }
+        return Set(profiles.flatMap { $0.accounts.flatMap { [$0.passwordReference, $0.twoFactorReference].compactMap { $0 } } })
+    }
+
+    // 在 profiles.json 文件锁内写新凭据、回收最后一个引用，并在元数据提交失败时回滚。
+    private func commitAccounts(previous: Set<UUID>, next: Set<UUID>, secrets: [UUID: String],
+                                credentials: any CredentialStore, write: () throws -> Void) throws {
+        var added: [String] = []
+        var removed: [String: String] = [:]
+        let prefix = "profile-account."
+        do {
+            for ref in next.subtracting(previous) {
+                guard let secret = secrets[ref], !secret.isEmpty else { throw ProfileAccountError.missingSecret }
+                let key = prefix + ref.uuidString
+                try credentials.setPassword(secret, forKey: key)
+                added.append(key)
+            }
+            for ref in previous.subtracting(next) {
+                let key = prefix + ref.uuidString
+                if let old = try credentials.password(forKey: key) {
+                    try credentials.removePassword(forKey: key)
+                    removed[key] = old
+                }
+            }
+            try write()
+        } catch {
+            for key in added { try credentials.removePassword(forKey: key) }
+            for (key, value) in removed { try credentials.setPassword(value, forKey: key) }
+            throw error
         }
     }
 
@@ -113,6 +178,35 @@ public typealias ProfileRepository = RecordRepository<Profile>
 public typealias ProxyRepository = RecordRepository<ProxySettings>
 
 public extension RecordRepository where Record == Profile {
+    /// 配置与编号取自同一份原子快照，避免在 CLI 同时创建环境时读到不同版本。
+    func numberedProfiles() throws -> (profiles: [Profile], numbers: ProfileNumbers) {
+        try locked {
+            let document = try store.loadDocument()
+            return (document.records, try document.profileNumbers ?? ProfileNumbers(existing: document.records))
+        }
+    }
+
+    func recordLastIP(_ ip: String, for id: UUID) throws {
+        guard ProxyStringParser.isIPAddress(ip) else { throw URLError(.cannotParseResponse) }
+        try mutateDocument { document in
+            guard document.records.contains(where: { $0.id == id }) else { throw RepositoryError.notFound(id) }
+            document.lastIPs = document.lastIPs ?? [:]
+            document.lastIPs?[id.uuidString] = ip
+        }
+    }
+
+    func organizedProfiles() throws -> (profiles: [Profile], numbers: ProfileNumbers, organization: ProfileOrganization) {
+        let snapshot = try profileListSnapshot()
+        return (snapshot.profiles, snapshot.numbers, snapshot.organization)
+    }
+
+    func profileListSnapshot() throws -> (profiles: [Profile], numbers: ProfileNumbers, organization: ProfileOrganization, lastIPs: [String: String]) {
+        try locked {
+            let document = try store.loadDocument()
+            return (document.records, try document.profileNumbers ?? ProfileNumbers(existing: document.records), document.organization ?? .init(), document.lastIPs ?? [:])
+        }
+    }
+
     /// 文件位于 `directory/profiles.json`。
     static func profiles(in directory: URL) -> ProfileRepository {
         RecordRepository(store: JSONDocumentStore<Profile>(

@@ -23,7 +23,7 @@ struct CookieImportView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("选择文件…") { chooseFile() }
+                CookieFileButton(text: $rawText, errorText: $errorText)
                     .disabled(isImporting)
             }
 
@@ -65,20 +65,6 @@ struct CookieImportView: View {
         .onChange(of: rawText) { errorText = nil }
     }
 
-    private func chooseFile() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.json, .plainText, .text]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            rawText = try String(contentsOf: url, encoding: .utf8)
-            errorText = nil
-        } catch {
-            errorText = error.localizedDescription
-        }
-    }
-
     private func runImport() {
         errorText = nil
         isImporting = true
@@ -93,6 +79,27 @@ struct CookieImportView: View {
                 model.message = ManagerModel.Message(title: L10n.text("导入成功"), detail: detail)
             } catch {
                 errorText = DisplayText.describe(error)
+            }
+        }
+    }
+}
+
+struct CookieFileButton: View {
+    @Binding var text: String
+    @Binding var errorText: String?
+
+    var body: some View {
+        Button("选择文件…") {
+            let panel = NSOpenPanel()
+            panel.allowsMultipleSelection = false
+            panel.canChooseDirectories = false
+            panel.allowedContentTypes = [.json, .plainText, .text]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do {
+                text = try String(contentsOf: url, encoding: .utf8)
+                errorText = nil
+            } catch {
+                errorText = error.localizedDescription
             }
         }
     }

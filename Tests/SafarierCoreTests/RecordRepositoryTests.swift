@@ -37,6 +37,24 @@ final class RecordRepositoryTests: XCTestCase {
         XCTAssertEqual(try repository.all(), [second])
     }
 
+    func testLastIPSurvivesEditsAndDoesNotFollowCopiesOrDeletedProfiles() throws {
+        let repo = ProfileRepository.profiles(in: directory)
+        let original = Profile(name: "Original", mode: .persistent)
+        try JSONDocumentStore<Profile>.encode([original]).write(to: directory.appendingPathComponent("profiles.json"))
+        XCTAssertTrue(try repo.profileListSnapshot().lastIPs.isEmpty)
+        try repo.recordLastIP("192.0.2.7", for: original.id)
+        try repo.recordLastIP("2001:db8::5", for: original.id)
+        XCTAssertThrowsError(try repo.recordLastIP("192.0.2.1\0suffix", for: original.id))
+        XCTAssertThrowsError(try repo.recordLastIP("192.0.2.1", for: UUID()))
+        var edited = original
+        edited.name = "Edited"
+        try repo.saveProfiles([edited], replacing: original, creating: .init())
+        try repo.insert(edited.duplicated(name: "Copy"))
+        XCTAssertEqual(try repo.profileListSnapshot().lastIPs, [original.id.uuidString: "2001:db8::5"])
+        try repo.delete(id: original.id)
+        XCTAssertTrue(try repo.profileListSnapshot().lastIPs.isEmpty)
+    }
+
     func testDuplicateInsertThrows() throws {
         let repository = ProfileRepository.profiles(in: directory)
         let profile = Profile(name: "Dup", mode: .persistent)
@@ -45,6 +63,66 @@ final class RecordRepositoryTests: XCTestCase {
         XCTAssertThrowsError(try repository.insert(profile)) { error in
             XCTAssertEqual(error as? RepositoryError, .duplicateID(profile.id))
         }
+    }
+
+    func testBulkInsertRejectsEntireChunkOnDuplicateOrInvalidRecord() throws {
+        let repository = ProfileRepository.profiles(in: directory)
+        let first = Profile(name: "First", mode: .ephemeral)
+        let next = Profile(name: "Next", mode: .ephemeral)
+        try repository.insert(first)
+        for chunk in [[next, first], [next, next], [next, Profile(name: "", mode: .ephemeral)]] {
+            XCTAssertThrowsError(try repository.insert(contentsOf: chunk))
+            XCTAssertEqual(try repository.all(), [first])
+        }
+        try repository.insert(contentsOf: [next])
+        XCTAssertEqual(try repository.all(), [first, next])
+    }
+
+    func testGroupMergeRemovalAndTagEditsPreserveProfilesAndNumbers() throws {
+        let repo = ProfileRepository.profiles(in: directory)
+        let original = Profile(name: "Legacy", mode: .persistent)
+        try JSONDocumentStore<Profile>.encode([original]).write(to: directory.appendingPathComponent("profiles.json"))
+        let a = ProfileGroup(name: "A")
+        let b = ProfileGroup(name: "B", notes: "Destination")
+        let tag = ProfileTag(name: "QA", color: .purple)
+        try repo.saveGroup(a, replacing: nil)
+        try repo.saveGroup(b, replacing: nil)
+        XCTAssertThrowsError(try repo.saveGroup(ProfileGroup(name: "a"), replacing: nil))
+        try repo.changeMembership(of: [original], to: .move(a.id))
+        try repo.changeMembership(of: [original], to: .addTags([tag.id]), creating: .init(tags: [tag]))
+        try repo.removeGroups([a], movingMembersTo: b.id)
+        var renamed = tag
+        renamed.name = "Review"
+        try repo.saveTag(renamed, replacing: tag)
+        var snapshot = try repo.organizedProfiles()
+        XCTAssertEqual(snapshot.profiles.first?.tagIDs, [tag.id])
+        XCTAssertEqual(snapshot.profiles.first?.groupID, b.id)
+        XCTAssertEqual(snapshot.organization.tags, [renamed])
+        XCTAssertThrowsError(try repo.removeTag(tag))
+        let empty = ProfileGroup(name: "Empty")
+        try repo.saveGroup(empty, replacing: nil)
+        XCTAssertThrowsError(try repo.removeGroups([a, empty]))
+        XCTAssertTrue(try repo.organizedProfiles().organization.groups.contains(empty))
+        try repo.removeGroups([b, empty])
+        try repo.removeTag(renamed)
+        snapshot = try ProfileRepository.profiles(in: directory).organizedProfiles()
+        XCTAssertEqual(snapshot.profiles, [original])
+        XCTAssertEqual(snapshot.numbers[original.id], 0)
+        XCTAssertEqual(snapshot.organization, .init())
+    }
+
+    func testBulkMembershipConflictRollsBackNewOptionsAndEveryRow() throws {
+        let repo = ProfileRepository.profiles(in: directory)
+        let profiles = ["One", "Two"].map { Profile(name: $0, mode: .ephemeral) }
+        try repo.insert(contentsOf: profiles)
+        let first = ProfileGroup(name: "A")
+        let later = ProfileGroup(name: "B")
+        try repo.changeMembership(of: [profiles[1]], to: .move(first.id), creating: .init(groups: [first]))
+        XCTAssertThrowsError(try repo.changeMembership(of: profiles, to: .move(later.id), creating: .init(groups: [later])))
+        let snapshot = try repo.organizedProfiles()
+        XCTAssertEqual(snapshot.profiles.map(\.groupID), [nil, first.id])
+        XCTAssertEqual(snapshot.organization.groups, [first])
+        XCTAssertThrowsError(try repo.changeMembership(of: [profiles[0]], to: .addTags([UUID()])))
     }
 
     func testUpdateMissingThrowsNotFound() throws {
@@ -87,6 +165,31 @@ final class RecordRepositoryTests: XCTestCase {
         XCTAssertEqual(try reloaded.all(), [profile])
     }
 
+    func testLegacyNumbersSurviveRenameDeletionAndReopeningAnEmptyWorkspace() throws {
+        let file = directory.appendingPathComponent("profiles.json")
+        let date = Date(timeIntervalSince1970: 1000)
+        let first = Profile(name: "Old", mode: .persistent, createdAt: date)
+        let second = Profile(name: "Same time", mode: .ephemeral, createdAt: date)
+        let third = Profile(name: "Later", mode: .persistent, createdAt: date.addingTimeInterval(1))
+        try JSONDocumentStore<Profile>.encode([third, first, second]).write(to: file)
+        let repository = ProfileRepository.profiles(in: directory)
+        let initial = try repository.numberedProfiles()
+        XCTAssertEqual([first, second, third].map { initial.numbers[$0.id] }, [0, 1, 2])
+        try repository.delete(id: third.id)
+        try repository.mutate(id: first.id) { $0.name = "Renamed" }
+        let copy = first.duplicated(name: "Copy")
+        try repository.insert(copy)
+        let numbered = try ProfileRepository.profiles(in: directory).numberedProfiles()
+        XCTAssertEqual(numbered.numbers[first.id], 0)
+        XCTAssertEqual(numbered.numbers[copy.id], 3)
+        XCTAssertNil(numbered.numbers[third.id])
+        for profile in numbered.profiles { try repository.delete(id: profile.id) }
+        let after = Profile(name: "After deleting all", mode: .ephemeral)
+        let reopened = ProfileRepository.profiles(in: directory)
+        try reopened.insert(after)
+        XCTAssertEqual(try reopened.numberedProfiles().numbers[after.id], 4)
+    }
+
     func testProxyRepositoryUsesProxiesFile() throws {
         let repository = ProxyRepository.proxies(in: directory)
         let proxy = ProxySettings(name: "Proxy", kind: .httpConnect, host: "10.0.0.1", port: 3128)
@@ -104,6 +207,8 @@ final class RecordRepositoryTests: XCTestCase {
             catch { XCTFail("并发插入失败：\(error)") }
         }
         XCTAssertEqual(Set(try ProfileRepository.profiles(in: root).all().map(\.id)), Set(profiles.map(\.id)))
+        let numbered = try ProfileRepository.profiles(in: root).numberedProfiles()
+        XCTAssertEqual(Set(profiles.compactMap { numbered.numbers[$0.id] }), Set(0..<profiles.count))
 
         DispatchQueue.concurrentPerform(iterations: profiles.count) { index in
             var profile = profiles[index]

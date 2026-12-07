@@ -25,6 +25,53 @@ final class InlineProfileEditorTests: XCTestCase {
         return profile
     }
 
+    func testOrganizationDraftCancelSaveAndDuplicate() async throws {
+        let profile = try insert("Sample")
+        let model = ManagerModel(workspace: workspace)
+        let editor = model.editor(for: profile)
+        let group = ProfileGroup(name: "Work")
+        let tag = ProfileTag(name: "Review", color: .orange)
+        editor.values.newOptions = ProfileOrganization(groups: [group], tags: [tag])
+        editor.values.groupID = group.id
+        editor.values.tagIDs = [tag.id]
+        let draft = editor.values
+        editor.reset(to: profile)
+        XCTAssertNil(editor.values.groupID)
+        XCTAssertEqual(editor.values.newOptions, .init())
+        XCTAssertEqual(try workspace.profiles.organizedProfiles().organization, .init())
+
+        editor.values = draft
+        let saved = await editor.save(using: model, selectSavedProfile: false)
+        XCTAssertTrue(saved)
+        let edited = try XCTUnwrap(model.profile(profile.id))
+        XCTAssertEqual(edited.tagIDs, [tag.id])
+        let copy = try XCTUnwrap(model.duplicate(edited))
+        XCTAssertNotEqual(copy.id, edited.id)
+        XCTAssertEqual(copy.groupID, group.id)
+        XCTAssertEqual(copy.tagIDs, [tag.id])
+        let reopened = ManagerModel(workspace: workspace)
+        XCTAssertEqual(reopened.organization, draft.newOptions)
+        XCTAssertEqual(reopened.editor(for: edited).values.groupID, group.id)
+    }
+
+    func testFilterByGroupAndIndividualTagName() {
+        let group = ProfileGroup(name: "Design")
+        let tags = [ProfileTag(name: "First"), ProfileTag(name: "Second")]
+        let profile = Profile(name: "A", mode: .persistent, groupID: group.id, tagIDs: tags.map(\.id))
+        var row = ProfileListRow(profile: profile, state: .stopped, outbound: "")
+        row.tags = tags
+        row.groupName = group.name
+        var state = ProfileListState()
+        state.groupFilter = .group(group.id)
+        state.conditions = [ProfileFilterCondition(field: .tags, comparison: .equals, text: "second")]
+        XCTAssertEqual(state.visibleRows([row]).map(\.id), [profile.id])
+        state.groupFilter = .ungrouped
+        XCTAssertTrue(state.visibleRows([row]).isEmpty)
+        state.clearFilters()
+        state.search = "design"
+        XCTAssertEqual(state.visibleRows([row]).map(\.id), [profile.id])
+    }
+
     func testDraftSurvivesSelectionAndSavesOnlyItsProfile() async throws {
         let first = try insert("First")
         let second = try insert("Second")
@@ -55,33 +102,204 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertFalse(editor.isSaving)
     }
 
-    func testEditSheetCancelAndSaveWithPendingDetailChanges() async throws {
+    func testEditPageSurvivesNavigationAndCancelDiscardsOnlyThatDraft() async throws {
         let original = try insert("Original")
         let other = try insert("Other")
         let model = ManagerModel(workspace: workspace)
-        model.selection = .profile(other.id)
-        let detail = model.editor(for: original)
-        detail.values.notes = "From detail"
-
-        let cancelled = detail.copyForEditing()
-        cancelled.values.name = "Cancelled"
-        XCTAssertEqual(detail.values.name, original.name)
+        XCTAssertNil(model.selection)
+        model.selection = .profile(original.id)
+        let editor = model.editor(for: original)
+        editor.values.notes = "In progress"
+        model.newProfileEditor.values.name = "New draft"
+        model.selection = .proxies
+        model.selection = .profile(original.id)
+        XCTAssertTrue(model.editor(for: original) === editor)
+        XCTAssertEqual(editor.values.notes, "In progress")
+        editor.reset(to: original)
+        model.showProfileList()
+        XCTAssertFalse(editor.hasChanges)
         XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
+        XCTAssertEqual(model.newProfileEditor.values.name, "New draft")
 
-        let sheet = detail.copyForEditing()
-        XCTAssertEqual(sheet.values.notes, "From detail")
-        sheet.values.name = "Renamed"
-        let saved = await sheet.save(using: model, selectSavedProfile: false)
-        XCTAssertTrue(saved, sheet.errorText ?? "")
-        var expected = original
-        expected.name = "Renamed"
-        expected.notes = "From detail"
-        XCTAssertEqual(try workspace.profiles.record(id: original.id), expected)
-        XCTAssertEqual(detail.original, expected)
-        XCTAssertEqual(detail.values.name, "Renamed")
-        XCTAssertFalse(detail.hasChanges)
-        XCTAssertEqual(model.selection, .profile(other.id))
-        XCTAssertEqual(try workspace.profiles.record(id: other.id), other)
+        editor.values.notes = "Saved"
+        let saved = await editor.save(using: model, selectSavedProfile: false)
+        XCTAssertTrue(saved)
+        model.profileList.search = "Original"
+        model.profileList.checked = [other.id]
+        model.showProfileList(focusing: original.id)
+        XCTAssertEqual(model.profileList.search, "Original")
+        XCTAssertEqual(model.profileListRevealID, original.id)
+        XCTAssertNil(model.profileListScrollRequest)
+        XCTAssertEqual(model.selectedProfile?.id, other.id)
+        XCTAssertNil(model.selection)
+        model.profileList.checked.insert(original.id)
+        XCTAssertNil(model.selectedProfile)
+        model.finishNewProfile()
+        XCTAssertEqual(model.newProfileEditor.values.name, "")
+    }
+
+    func testQuickEditUpdatesOnlyItsFieldAndDetectsConflictingEdits() throws {
+        let original = try insert("Work")
+        let model = ManagerModel(workspace: workspace)
+        try workspace.profiles.mutate(id: original.id) { $0.name = "Updated elsewhere" }
+        try model.updateProfileField(.notes, for: original, value: "  two\nlines  ")
+        let saved = try XCTUnwrap(workspace.profiles.record(id: original.id))
+        XCTAssertEqual(saved.name, "Updated elsewhere")
+        XCTAssertEqual(saved.notes, "two\nlines")
+        XCTAssertThrowsError(try model.updateProfileField(.name, for: original, value: "Old draft")) {
+            XCTAssertTrue($0 is ProfileQuickEditError)
+        }
+        XCTAssertThrowsError(try model.updateProfileField(.name, for: saved, value: "  "))
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), saved)
+    }
+
+    func testQuickEditReopensPendingDraftAtRequestedField() throws {
+        let original = try insert("Work")
+        let model = ManagerModel(workspace: workspace)
+        let editor = model.editor(for: original)
+        editor.values.name = "Unsaved"
+        try model.updateProfileField(.notes, for: original, value: "List edit")
+        XCTAssertEqual(model.selection, .profile(original.id))
+        XCTAssertEqual(model.profileEditorFocus, .notes)
+        XCTAssertEqual(editor.values.name, "Unsaved")
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
+    }
+
+    func testDuplicatingWhileFilteredRequestsRevealWithoutClearingTheFilter() throws {
+        let original = try insert("Work")
+        let model = ManagerModel(workspace: workspace)
+        model.profileList.search = original.id.uuidString
+        model.profileList.checked = [original.id]
+        let copy = try XCTUnwrap(model.duplicate(original))
+        XCTAssertEqual(model.profileList.search, original.id.uuidString)
+        XCTAssertEqual(model.profileList.checked, [original.id])
+        XCTAssertEqual(model.profileListRevealID, copy.id)
+        XCTAssertEqual(model.profileListScrollRequest, copy.id)
+    }
+
+    func testListFilteringSortingAndSelectAllUseVisibleProfiles() {
+        let first = Profile(name: "Work 2", mode: .persistent, notes: "North")
+        let second = Profile(name: "Work 10", mode: .ephemeral)
+        let rows = [
+            ProfileListRow(profile: second, state: .running, outbound: "Office"),
+            ProfileListRow(profile: first, state: .stopped, outbound: "Direct")
+        ]
+        var list = ProfileListState()
+        list.sort(by: .name)
+        XCTAssertEqual(list.visibleRows(rows).map(\.id), [first.id, second.id])
+        list.sort(by: .name)
+        XCTAssertEqual(list.visibleRows(rows).map(\.id), [second.id, first.id])
+        for query in ["office", second.id.uuidString.lowercased(), "work 10"] {
+            list.search = query
+            XCTAssertEqual(list.visibleRows(rows).map(\.id), [second.id])
+        }
+        list.search = "north"
+        list.selectAll(list.visibleRows(rows), checked: true)
+        XCTAssertEqual(list.checked, [first.id])
+        list.search = ""
+        list.mode = .ephemeral
+        list.state = .running
+        list.selectAll(list.visibleRows(rows), checked: true)
+        XCTAssertEqual(list.checked, [second.id])
+        list.state = .starting
+        XCTAssertTrue(list.visibleRows(rows).isEmpty)
+        list.selectAll(rows, checked: false)
+        XCTAssertTrue(list.checked.isEmpty)
+    }
+
+    func testColumnOrderKeepsNewColumnsWhenReadingOlderPreferences() {
+        XCTAssertEqual(ProfileListColumn.ordered(by: ""), ProfileListColumn.allCases)
+        let columns = ProfileListColumn.ordered(by: "notes,obsolete,name,notes")
+        XCTAssertEqual(Array(columns.prefix(3)), [.number, .notes, .name])
+        XCTAssertTrue(columns.contains(.id))
+        XCTAssertEqual(columns.count, ProfileListColumn.allCases.count)
+    }
+
+    func testNumberColumnSortsNumericallyAndFiltersByNumber() {
+        let rows = [10, 2, 0].map {
+            ProfileListRow(profile: Profile(name: "Sample", mode: .ephemeral), number: $0, state: .stopped, outbound: "")
+        }
+        var list = ProfileListState()
+        list.sort(by: .number)
+        XCTAssertEqual(list.visibleRows(rows).compactMap(\.number), [0, 2, 10])
+        list.conditions = [ProfileFilterCondition(field: .number, comparison: .equals, text: "10")]
+        XCTAssertEqual(list.visibleRows(rows).compactMap(\.number), [10])
+    }
+
+    func testOutboundColumnShowsAddressAndProtocolWithoutProxyAuthentication() {
+        var profile = Profile(name: "Private", mode: .persistent)
+        let proxy = ProfileProxy(kind: .socks5, host: "2001:db8::10", port: 1080, username: "fixture-user")
+        profile.setOutbound(.privateProxy(proxy))
+        let row = ProfileListRow(profile: profile, state: .stopped, binding: .proxy(proxy.settings(for: profile.id)))
+        XCTAssertEqual(row.outbound, "SOCKS5")
+        XCTAssertEqual(row.outboundDetail, "[2001:db8::10]:1080")
+        XCTAssertFalse(row.text(for: .outbound).contains("fixture-user"))
+
+        let saved = ProxySettings(name: "Office", kind: .httpConnect, host: "192.0.2.4", port: 8080)
+        profile.setOutbound(.proxy(saved.id))
+        let savedRow = ProfileListRow(profile: profile, state: .stopped, binding: .proxy(saved))
+        XCTAssertEqual(savedRow.outbound, "Office")
+        XCTAssertEqual(savedRow.outboundDetail, "HTTP CONNECT · 192.0.2.4:8080")
+        var list = ProfileListState()
+        list.search = "192.0.2.4:8080"
+        XCTAssertEqual(list.visibleRows([savedRow, row]).map(\.id), [profile.id])
+    }
+
+    func testRangeSelectionUsesFilteredSortOrderAndModifierKeys() {
+        let ids = (0..<5).map { _ in UUID() }
+        let visible = [ids[3], ids[0], ids[2], ids[1]]
+        var list = ProfileListState()
+        list.select(ids[2], among: visible, extending: false, toggling: false)
+        list.select(ids[3], among: visible, extending: true, toggling: false)
+        XCTAssertEqual(list.checked, [ids[2], ids[0], ids[3]])
+        list.select(ids[0], among: visible, extending: false, toggling: true)
+        XCTAssertEqual(list.checked, [ids[2], ids[3]])
+        list.select(ids[1], among: [ids[1], ids[3]], extending: true, toggling: false)
+        XCTAssertEqual(list.checked, [ids[1]], "筛掉选择起点后，下次 Shift 点击从新行开始")
+    }
+
+    func testCompoundFiltersCombineWithSearchAndClearTogether() {
+        var local = ProfileListRow(profile: Profile(name: "Work", mode: .persistent, notes: "West"),
+                                   state: .running, outbound: "Office")
+        local.lastIP = "2001:db8::7"
+        let other = ProfileListRow(profile: Profile(name: "Homework", mode: .persistent, notes: "West"),
+                                   state: .running, outbound: "Office")
+        var list = ProfileListState()
+        list.search = "wes"
+        list.conditions = [
+            ProfileFilterCondition(field: .name, comparison: .equals, text: "work"),
+            ProfileFilterCondition(field: .outbound, text: "db8"),
+            ProfileFilterCondition(field: .state, state: .running)
+        ]
+        XCTAssertEqual(list.visibleRows([local, other]).map(\.id), [local.id])
+        list.mode = .ephemeral
+        XCTAssertTrue(list.visibleRows([local, other]).isEmpty)
+        list.clearFilters()
+        XCTAssertEqual(list.visibleRows([local, other]).count, 2)
+    }
+
+    func testBatchEligibilityAndPerProfileLaunchFailure() async throws {
+        let first = try insert("First")
+        let second = try insert("Second")
+        let draft = try insert("Unsaved")
+        // A directory in place of each log file makes process setup fail before spawning a Runner.
+        for profile in [first, second] {
+            try FileManager.default.createDirectory(at: workspace.runnerLogURL(for: profile.id), withIntermediateDirectories: true)
+        }
+        let model = ManagerModel(workspace: workspace)
+        model.editor(for: draft).values.notes = "Draft"
+        let selected = [first, draft, second]
+        XCTAssertEqual(selected.filter(model.canLaunch), [first, second])
+        selected.filter(model.canLaunch).forEach(model.launch)
+        XCTAssertTrue(selected.filter(model.canLaunch).isEmpty)
+        model.launch(first)
+        let deadline = Date().addingTimeInterval(3)
+        while model.runnerFailures.count != 2, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(Set(model.runnerFailures.keys), [first.id, second.id])
+        XCTAssertEqual(model.runState(first.id), .stopped)
+        XCTAssertEqual(selected.filter(model.canLaunch), [first, second])
     }
 
     func testInvalidInputStaysInDraftAndResetUsesLatestRecord() async throws {
@@ -93,6 +311,7 @@ final class InlineProfileEditorTests: XCTestCase {
         let saved = await editor.save(using: model, selectSavedProfile: false)
         XCTAssertFalse(saved)
         XCTAssertNotNil(editor.errorText)
+        XCTAssertEqual(editor.errorField, .languages)
         XCTAssertEqual(editor.values.languages, " , ")
         XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
         XCTAssertNil(model.duplicate(original), "不复制未保存草稿背后的旧设置")
@@ -160,6 +379,8 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertFalse(rejected)
         XCTAssertTrue(try workspace.profiles.all().isEmpty)
         editor.values.outboundKind = .direct
+        editor.values.languageSource = .system
+        editor.values.timeZoneSource = .system
         let saved = await editor.save(using: model, selectSavedProfile: true)
         XCTAssertTrue(saved)
         let profile = try XCTUnwrap(workspace.profiles.all().first)
@@ -178,7 +399,6 @@ final class InlineProfileEditorTests: XCTestCase {
         editor.values.proxyKind = .httpConnect
         editor.values.proxyHost = "proxy.example.com"
         editor.values.proxyPort = "8443"
-        editor.values.proxyAuthenticationEnabled = true
         editor.values.proxyUsername = "proxy-user"
         editor.values.proxyPassword = "proxy-secret"
         editor.values.cookieText = #"[{"name":"session","value":"cookie-secret","domain":"example.com"}]"#
@@ -259,6 +479,8 @@ final class InlineProfileEditorTests: XCTestCase {
         let saved = await editor.save(using: model, selectSavedProfile: false)
         XCTAssertFalse(saved)
         XCTAssertTrue(editor.errorText?.contains("2") == true)
+        XCTAssertEqual(editor.errorField, .startupTab(editor.values.startupTabs[1].id))
+        XCTAssertEqual(editor.errorSection, .tabs)
         XCTAssertEqual(editor.values.startupTabs[1].url, "not a URL")
         XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
         editor.values.startupTabs[1].url = ""

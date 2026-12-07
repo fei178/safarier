@@ -4,7 +4,28 @@ import SafarierCore
 import SafarierNetwork
 import SafarierWebKit
 
-enum RunState {
+enum ProfileQuickField: Hashable, Identifiable {
+    case name, notes
+
+    var id: Self { self }
+
+    var keyPath: WritableKeyPath<Profile, String> {
+        switch self {
+        case .name: return \.name
+        case .notes: return \.notes
+        }
+    }
+}
+
+enum ProfileQuickEditError: LocalizedError {
+    case fieldChanged
+
+    var errorDescription: String? {
+        L10n.text("此字段已在其他位置修改，请重新打开快捷编辑。")
+    }
+}
+
+enum RunState: CaseIterable {
     case stopped
     /// 已经起了 Runner 进程，还没拿到 profile 锁。
     case starting
@@ -41,14 +62,16 @@ final class ManagerModel: ObservableObject {
     }
 
     enum Selection: Hashable {
+        case newProfile
+        case bulkProfiles
+        case proxies
+        case subscriptions
         case profile(UUID)
         case subscription(UUID)
         case proxy(UUID)
     }
 
     enum Sheet: Identifiable {
-        case newProfile
-        case editProfile(Profile)
         case newSubscription
         case renameSubscription(Subscription)
         case newProxy
@@ -57,8 +80,6 @@ final class ManagerModel: ObservableObject {
 
         var id: String {
             switch self {
-            case .newProfile: return "new-profile"
-            case .editProfile(let profile): return "edit-profile-\(profile.id.uuidString)"
             case .newSubscription: return "new-subscription"
             case .renameSubscription(let subscription): return "rename-subscription-\(subscription.id.uuidString)"
             case .newProxy: return "new-proxy"
@@ -93,6 +114,9 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var nodeTests: [NodeTestKey: ProxyTestState] = [:]
 
     @Published private(set) var profiles: [Profile] = []
+    @Published private(set) var organization = ProfileOrganization()
+    @Published private(set) var lastIPs: [String: String] = [:]
+    @Published private(set) var profileNumbers = ProfileNumbers()
     @Published private(set) var proxies: [ProxySettings] = []
     @Published private(set) var subscriptions: [Subscription] = []
     @Published private(set) var running: Set<UUID> = []
@@ -102,6 +126,14 @@ final class ManagerModel: ObservableObject {
     /// 正在清理网站数据的 profile。
     @Published private(set) var purging: Set<UUID> = []
     @Published var selection: Selection?
+    @Published var profileList = ProfileListState()
+    @Published var profileEditorFocus: ProfileEditorField?
+    @Published var profileListRevealID: UUID?
+    @Published var profileListScrollRequest: UUID?
+    let bulkProfiles = BulkProfileCreation()
+    private(set) lazy var newProfileEditor = ProfileEditorState(original: nil)
+    @Published private(set) var requestedStops = Set<UUID>()
+    @Published private(set) var runnerFailures: [UUID: Message] = [:]
     @Published var sheet: Sheet?
     @Published var confirmation: Confirmation?
     @Published var message: Message?
@@ -116,8 +148,8 @@ final class ManagerModel: ObservableObject {
     }
 
     private func requireSavedProfile(_ profile: Profile) -> Bool {
-        guard let editor = profileEditors[profile.id], editor.hasChanges || editor.isSaving else { return true }
-        message = Message(title: L10n.text("环境还有未保存的修改"), detail: L10n.text("请先在详情页保存或还原修改。"))
+        guard hasPendingEdits(profile.id) else { return true }
+        message = Message(title: L10n.text("环境还有未保存的修改"), detail: L10n.text("请先在编辑页保存或还原修改。"))
         return false
     }
 
@@ -142,7 +174,6 @@ final class ManagerModel: ObservableObject {
             self.nodeBatchTester = { try await ProxyConnectionTester.check(nodes: $0, update: $1) }
         }
         reload()
-        selection = profiles.first.map { .profile($0.id) } ?? proxies.first.map { .proxy($0.id) } ?? subscriptions.first.map { .subscription($0.id) }
     }
 
     deinit {
@@ -162,7 +193,7 @@ final class ManagerModel: ObservableObject {
 
     func reload() {
         do {
-            let profiles = try workspace.profiles.all()
+            let (profiles, numbers, catalog, lastIPs) = try workspace.profiles.profileListSnapshot()
             let proxies = try workspace.proxies.all()
             let subscriptions = try workspace.subscriptions.all()
             for (id, editor) in profileEditors {
@@ -172,7 +203,20 @@ final class ManagerModel: ObservableObject {
                     profileEditors.removeValue(forKey: id)
                 }
             }
-            if profiles != self.profiles { self.profiles = profiles }
+            if profiles != self.profiles {
+                self.profiles = profiles
+                let ids = Set(profiles.map(\.id))
+                profileList.checked.formIntersection(ids)
+                runnerFailures = runnerFailures.filter { ids.contains($0.key) }
+            }
+            if catalog != organization {
+                organization = catalog
+                if case .group(let id) = profileList.groupFilter, !catalog.groups.contains(where: { $0.id == id }) {
+                    profileList.groupFilter = .all
+                }
+            }
+            if lastIPs != self.lastIPs { self.lastIPs = lastIPs }
+            if numbers != profileNumbers { profileNumbers = numbers }
             if proxies != self.proxies {
                 let previous = Dictionary(uniqueKeysWithValues: self.proxies.map { ($0.id, $0) })
                 let current = Dictionary(uniqueKeysWithValues: proxies.map { ($0.id, $0) })
@@ -247,6 +291,7 @@ final class ManagerModel: ObservableObject {
             workspace.isRunning($0) && workspace.runnerPID($0) != getpid()
         })
         if now != running { running = now }
+        if !requestedStops.isSubset(of: now) { requestedStops.formIntersection(now) }
         if !starting.isDisjoint(with: now) { starting.subtract(now) }
         guard orphanCleanupTask == nil else { return }
         let idle = profiles.map(\.id).filter { !now.contains($0) && !starting.contains($0) }
@@ -470,7 +515,22 @@ final class ManagerModel: ObservableObject {
         selection = .proxy(proxy.id)
     }
 
-    func testPrivateProxy(_ proxy: ProfileProxy, password: String?, profileID: UUID?) async throws -> ProxyConnectionResult {
+    /// 复制来源的密码只给同一协议、主机、端口和用户名使用；修改地址后必须自行输入。
+    func profileProxyPassword(for values: ProfileEditorValues) throws -> String? {
+        guard values.outboundKind == .proxy, values.proxySource == .currentEnvironment,
+              !values.proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        if !values.proxyPassword.isEmpty { return values.proxyPassword }
+        guard let source = values.copiedProxy, source.privateProxy == (try values.privateProxy()) else { return nil }
+        guard let current = try workspace.proxies.record(id: source.id), current.upstream == nil,
+              current.privateProxy == source.privateProxy else { throw ProfileQuickEditError.fieldChanged }
+        guard let password = try credentials.password(forKey: current.credentialKey), !password.isEmpty else {
+            throw ProxyManagementError.missingPassword
+        }
+        return password
+    }
+
+    func testPrivateProxy(_ proxy: ProfileProxy, password: String?, profileID: UUID?,
+                          service: IPLookupService, apiKey: String) async throws -> ProxyConnectionResult {
         let settings = proxy.settings(for: profileID ?? UUID())
         try settings.validate()
         var password = password
@@ -479,7 +539,8 @@ final class ManagerModel: ObservableObject {
             password = try credentials.password(forKey: ProfileProxy.credentialKey(for: profileID))
         }
         if proxy.username != nil, password?.isEmpty != false { throw ProxyManagementError.missingPassword }
-        return try await proxyTester(settings, proxy.username == nil ? nil : password)
+        return try await ProxyConnectionTester.check(proxy: settings, password: proxy.username == nil ? nil : password,
+                                                     service: service, apiKey: apiKey)
     }
 
     func deleteProxy(_ proxy: ProxySettings) throws {
@@ -520,8 +581,70 @@ final class ManagerModel: ObservableObject {
     }
 
     var selectedProfile: Profile? {
-        guard case .profile(let id) = selection else { return nil }
-        return profile(id)
+        switch selection {
+        case .profile(let id): return profile(id)
+        case nil where profileList.checked.count == 1: return profileList.checked.first.flatMap(profile)
+        default: return nil
+        }
+    }
+
+    func openProfileEditor(_ id: UUID, focusing field: ProfileQuickField? = nil) {
+        profileEditorFocus = field.map { $0 == .name ? .name : .notes }
+        profileListRevealID = nil
+        profileListScrollRequest = nil
+        selection = .profile(id)
+    }
+
+    func openProfileNetworkEditor(_ id: UUID) {
+        openProfileEditor(id)
+        profileEditorFocus = .outbound
+    }
+
+    func showProfileList(focusing id: UUID? = nil, newlyCreated: Bool = false) {
+        profileListRevealID = id
+        profileListScrollRequest = newlyCreated ? id : nil
+        selection = nil
+    }
+
+    func updateProfileField(_ field: ProfileQuickField, for profile: Profile, value: String) throws {
+        if hasPendingEdits(profile.id) {
+            openProfileEditor(profile.id, focusing: field)
+            return
+        }
+        let key = field.keyPath
+        // 锁内只修改本字段，其他窗口刚写入的配置和私有代理凭据都由原记录保留。
+        do {
+            try workspace.profiles.mutate(id: profile.id) { current in
+                guard current[keyPath: key] == profile[keyPath: key] else {
+                    throw ProfileQuickEditError.fieldChanged
+                }
+                current[keyPath: key] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } catch ProfileQuickEditError.fieldChanged {
+            reload()
+            throw ProfileQuickEditError.fieldChanged
+        }
+        reload()
+        profileListRevealID = profile.id
+    }
+
+    func finishNewProfile() {
+        newProfileEditor = ProfileEditorState(original: nil)
+    }
+
+    func hasPendingEdits(_ id: UUID) -> Bool {
+        guard let editor = profileEditors[id] else { return false }
+        return editor.hasChanges || editor.isSaving
+    }
+
+    func canLaunch(_ profile: Profile) -> Bool {
+        runState(profile.id) == .stopped && !purging.contains(profile.id) && !hasPendingEdits(profile.id)
+    }
+
+    private func recordRunnerFailure(_ profile: Profile, title: String, detail: String) {
+        let failure = Message(title: title, detail: detail)
+        runnerFailures[profile.id] = failure
+        message = failure
     }
 
     func runState(_ id: UUID) -> RunState {
@@ -551,7 +674,8 @@ final class ManagerModel: ObservableObject {
     // MARK: - Runner
 
     func launch(_ profile: Profile) {
-        guard requireSavedProfile(profile), runState(profile.id) == .stopped else { return }
+        guard requireSavedProfile(profile), canLaunch(profile) else { return }
+        runnerFailures.removeValue(forKey: profile.id)
         starting.insert(profile.id)
         if let cleanup = orphanCleanupTask {
             // 清理持锁期间仍允许点击启动；异步等锁释放，避免 Runner 因竞争锁而启动失败。
@@ -580,7 +704,8 @@ final class ManagerModel: ObservableObject {
         if profile.requiresSingbox(hasUpstreamProxy: { proxy($0)?.upstream != nil }),
            !FileManager.default.isExecutableFile(atPath: singbox.path) {
             starting.remove(profile.id)
-            report(L10n.text("无法启动「%@」", profile.name), SingboxProcessError.executableNotFound(singbox))
+            recordRunnerFailure(profile, title: L10n.text("无法启动「%@」", profile.name),
+                                detail: DisplayText.describe(SingboxProcessError.executableNotFound(singbox)))
             return
         }
         let logURL = workspace.runnerLogURL(for: profile.id)
@@ -600,7 +725,7 @@ final class ManagerModel: ObservableObject {
             }
         } catch {
             starting.remove(profile.id)
-            report(L10n.text("无法启动「%@」", profile.name), error)
+            recordRunnerFailure(profile, title: L10n.text("无法启动「%@」", profile.name), detail: DisplayText.describe(error))
         }
     }
 
@@ -612,7 +737,7 @@ final class ManagerModel: ObservableObject {
             ? L10n.text("Runner 被信号 %lld 结束。", Int(exit.status))
             : L10n.text("Runner 退出码 %lld。", Int(exit.status))
         let detail = [reason, Self.logTail(logURL, from: logOffset), L10n.text("日志：%@", logURL.path)].compactMap { $0 }
-        message = Message(title: L10n.text("「%@」启动失败或异常退出", profile.name), detail: detail.joined(separator: "\n\n"))
+        recordRunnerFailure(profile, title: L10n.text("「%@」启动失败或异常退出", profile.name), detail: detail.joined(separator: "\n\n"))
     }
 
     /// 只读本次启动后的末尾 64 KiB，避免异常退出时把整份日志搬进主线程。
@@ -643,39 +768,77 @@ final class ManagerModel: ObservableObject {
     /// 和在 Runner 里按 ⌘Q 一样，正常退出、释放锁。
     func stop(_ profile: Profile) {
         guard let pid = workspace.runnerPID(profile.id), pid != getpid() else { return }
-        if let app = NSRunningApplication(processIdentifier: pid), app.terminate() { return }
-        kill(pid, SIGTERM)
+        if let app = NSRunningApplication(processIdentifier: pid), app.terminate() {
+            requestedStops.insert(profile.id)
+            return
+        }
+        if kill(pid, SIGTERM) != 0 && errno != ESRCH {
+            let detail = String(cString: strerror(errno))
+            recordRunnerFailure(profile, title: L10n.text("无法结束「%@」", profile.name), detail: detail)
+        }
     }
 
     // MARK: - profile
+
+    func validatedProfileOutbound(_ outbound: Profile.Outbound,
+                                  executableURL: URL = SingboxProcessManager.defaultExecutableURL) async throws -> Profile.Outbound {
+        switch outbound {
+        case .customSingbox(let json):
+            return try await Task.detached {
+                .customSingbox(try CustomOutbound.checked(json, executableURL: executableURL))
+            }.value
+        case .proxy(let id):
+            do {
+                let proxies = try workspace.proxies.all()
+                guard let proxy = proxies.first(where: { $0.id == id }) else { throw RepositoryError.notFound(id) }
+                _ = try workspace.validateProxyChain(proxy, among: proxies)
+            } catch {
+                throw ProfileEditorError.field(.proxy, DisplayText.describe(error))
+            }
+        case .subscriptionNode(let id, let name):
+            guard let subscription = try workspace.subscriptions.record(id: id) else {
+                throw ProfileEditorError.field(.subscription, DisplayText.describe(WorkspaceError.subscriptionNotFound(id)))
+            }
+            guard subscription.nodes.contains(where: { $0.name == name }) else {
+                let missing = WorkspaceError.nodeNotFound(subscription: subscription.name, node: name)
+                throw ProfileEditorError.field(.node, DisplayText.describe(missing))
+            }
+        case .privateProxy(let proxy):
+            try proxy.settings(for: UUID()).validate()
+        case .direct: break
+        }
+        return outbound
+    }
 
     /// 校验期间不修改磁盘记录；失败时旧配置仍然完整保留。
     func saveValidated(_ profile: Profile, isNew: Bool, executableURL: URL = SingboxProcessManager.defaultExecutableURL,
                        expectedProfile: Profile? = nil, selectSavedProfile: Bool = true,
                        privateProxyPassword: String? = nil,
-                       pendingCookieImport: PendingCookieImport? = nil) async throws {
+                       pendingCookieImport: PendingCookieImport? = nil, creating: ProfileOrganization = .init(),
+                       accountSecrets: [UUID: String] = [:]) async throws {
         try profile.validate()
         var checkedProfile = profile
-        if let json = profile.customOutboundJSON {
-            checkedProfile.customOutboundJSON = try await Task.detached {
-                try CustomOutbound.checked(json, executableURL: executableURL)
-            }.value
-        }
-        if let expectedProfile, try workspace.profiles.record(id: profile.id) != expectedProfile {
-            throw ProfileEditorError.changedExternally
-        }
+        checkedProfile.setOutbound(try await validatedProfileOutbound(profile.outbound, executableURL: executableURL))
         try save(checkedProfile, isNew: isNew, selectSavedProfile: selectSavedProfile,
-                 privateProxyPassword: privateProxyPassword, pendingCookieImport: pendingCookieImport)
-        if let expectedProfile, let saved = self.profile(expectedProfile.id) {
-            // 弹窗保存后，详情页原有的草稿也已提交。详情页自身保存时由编辑器更新。
-            profileEditors[saved.id]?.reset(to: saved)
-        }
+                 privateProxyPassword: privateProxyPassword, pendingCookieImport: pendingCookieImport,
+                 expectedProfile: expectedProfile, creating: creating, accountSecrets: accountSecrets)
     }
 
     func save(_ profile: Profile, isNew: Bool, selectSavedProfile: Bool = true,
               privateProxyPassword: String? = nil,
-              pendingCookieImport: PendingCookieImport? = nil) throws {
+              pendingCookieImport: PendingCookieImport? = nil, expectedProfile: Profile? = nil,
+                        creating: ProfileOrganization = .init(), accountSecrets: [UUID: String] = [:]) throws {
+        try persistProfile(profile, isNew: isNew, privateProxyPassword: privateProxyPassword,
+                           pendingCookieImport: pendingCookieImport, expectedProfile: expectedProfile, creating: creating, accountSecrets: accountSecrets)
+        reload()
+        if selectSavedProfile { selection = .profile(profile.id) }
+    }
+
+    func persistProfile(_ profile: Profile, isNew: Bool, privateProxyPassword: String?,
+                        pendingCookieImport: PendingCookieImport? = nil, expectedProfile: Profile? = nil,
+                        creating: ProfileOrganization = .init(), accountSecrets: [UUID: String] = [:]) throws {
         let previousProfile = isNew ? nil : try workspace.profiles.record(id: profile.id)
+        if let expectedProfile, previousProfile != expectedProfile { throw ProfileEditorError.changedExternally }
         let credentialKey = ProfileProxy.credentialKey(for: profile.id)
         let usesPrivateProxy = profile.privateProxy != nil || previousProfile?.privateProxy != nil
         let previousPassword = usesPrivateProxy ? try credentials.password(forKey: credentialKey) : nil
@@ -691,18 +854,64 @@ final class ManagerModel: ObservableObject {
                 try workspace.pendingCookieImports.stage(pendingCookieImport, for: profile.id)
             }
             do {
-                if isNew {
+                if creating != .init() || !profile.accounts.isEmpty || previousProfile?.accounts.isEmpty == false {
+                    if !isNew, previousProfile == nil { throw RepositoryError.notFound(profile.id) }
+                    try workspace.profiles.saveProfiles([profile], replacing: isNew ? nil : previousProfile, creating: creating,
+                                                      accountSecrets: accountSecrets, credentials: credentials)
+                } else if isNew {
                     try workspace.profiles.insert(profile)
                 } else {
-                    try workspace.profiles.update(profile)
+                    try workspace.profiles.update(profile) { records in
+                        if let expectedProfile, records.first(where: { $0.id == profile.id }) != expectedProfile {
+                            throw ProfileEditorError.changedExternally
+                        }
+                    }
                 }
             } catch {
                 if pendingCookieImport != nil { try? workspace.pendingCookieImports.remove(for: profile.id) }
                 throw error
             }
         }
+    }
+
+    /// 快捷编辑只替换出站，保留其他窗口在弹窗打开后写入的名称、备注等字段。
+    func updateProfileProxy(for original: Profile, values: ProfileEditorValues,
+                            executableURL: URL = SingboxProcessManager.defaultExecutableURL) async throws {
+        let outbound = try await validatedProfileOutbound(values.outbound(), executableURL: executableURL)
+        guard !hasPendingEdits(original.id) else {
+            openProfileNetworkEditor(original.id)
+            throw ProfileQuickEditError.fieldChanged
+        }
+        let replacement: ProfileProxy?
+        if case .privateProxy(let proxy) = outbound { replacement = proxy } else { replacement = nil }
+        let key = ProfileProxy.credentialKey(for: original.id)
+        let previous = original.privateProxy != nil || replacement != nil ? try credentials.password(forKey: key) : nil
+        var next: String?
+        if let replacement, replacement.username != nil {
+            next = try profileProxyPassword(for: values) ?? (replacement == original.privateProxy ? previous : nil)
+            guard next?.isEmpty == false else { throw ProxyManagementError.missingPassword }
+        }
+        do {
+            try withProxyPassword(next, previous: previous, key: key) {
+                try workspace.profiles.mutate(id: original.id) { latest in
+                    guard latest.outbound == original.outbound, latest.ipLookupService == original.ipLookupService else {
+                        throw ProfileQuickEditError.fieldChanged
+                    }
+                    latest.setOutbound(outbound)
+                    latest.ipLookupService = values.ipLookupService
+                    if case .direct = outbound {
+                        // 直连环境不能保留「跟随代理」的语言、时区模式。
+                        latest.followProxyLanguages = false
+                        latest.followProxyTimeZone = false
+                    }
+                }
+            }
+        } catch {
+            reload()
+            throw error
+        }
         reload()
-        if selectSavedProfile { selection = .profile(profile.id) }
+        profileListRevealID = original.id
     }
 
     /// 复制环境：设置全部照抄、换新 ID，名字加「副本」后缀；网站数据（Cookie、登录状态）不复制。
@@ -714,7 +923,8 @@ final class ManagerModel: ObservableObject {
         do {
             let password = profile.privateProxy?.username == nil
                 ? nil : try credentials.password(forKey: ProfileProxy.credentialKey(for: profile.id))
-            try save(copy, isNew: true, privateProxyPassword: password)
+            try save(copy, isNew: true, selectSavedProfile: false, privateProxyPassword: password)
+            showProfileList(focusing: copy.id, newlyCreated: true)
         } catch {
             report(L10n.text("复制「%@」失败", profile.name), error)
             return nil
@@ -727,6 +937,8 @@ final class ManagerModel: ObservableObject {
         guard runState(profile.id) == .stopped, !purging.contains(profile.id) else { return }
         Task {
             do {
+                let lock = try cookieLock(for: profile)
+                defer { lock.release() }
                 if purgeData, profile.mode == .persistent {
                     purging.insert(profile.id)
                     defer { purging.remove(profile.id) }
@@ -735,7 +947,7 @@ final class ManagerModel: ObservableObject {
                 let key = ProfileProxy.credentialKey(for: profile.id)
                 let previous = profile.privateProxy == nil ? nil : try credentials.password(forKey: key)
                 try withProxyPassword(nil, previous: previous, key: key) {
-                    try workspace.profiles.delete(id: profile.id)
+                    try workspace.profiles.delete(id: profile.id, credentials: credentials)
                 }
                 workspace.removeRunnerArtifacts(for: profile.id)
                 reload()
@@ -747,10 +959,12 @@ final class ManagerModel: ObservableObject {
 
     func purgeData(_ profile: Profile) {
         guard profile.mode == .persistent, runState(profile.id) == .stopped, !purging.contains(profile.id) else { return }
-        purging.insert(profile.id)
         Task {
-            defer { purging.remove(profile.id) }
             do {
+                let lock = try cookieLock(for: profile)
+                defer { lock.release() }
+                purging.insert(profile.id)
+                defer { purging.remove(profile.id) }
                 try await DataStoreManager().removePersistentData(for: profile.id)
                 try? FileManager.default.removeItem(at: workspace.historyURL(for: profile.id))
                 try workspace.pendingCookieImports.remove(for: profile.id)
@@ -762,11 +976,12 @@ final class ManagerModel: ObservableObject {
     }
 
     func importCookies(from raw: String, for profile: Profile) async throws -> CookieImportResult {
-        guard profile.mode == .persistent, runState(profile.id) == .stopped, !purging.contains(profile.id) else {
-            throw CookieImportError.noValidCookies
-        }
+        guard profile.mode == .persistent else { throw ProfileCookieError.unavailable }
         let result = try CookieImportParser.parse(raw)
-        await DataStoreManager().importCookies(result.cookies, for: profile.id)
+        let snapshot = try await loadCookies(for: profile)
+        var draft = ProfileCookieDraft(snapshot)
+        draft.merge(result.cookies)
+        try await saveWithCookies(draft, for: profile, saveMetadata: {})
         return result
     }
 

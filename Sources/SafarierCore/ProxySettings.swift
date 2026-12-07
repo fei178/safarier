@@ -90,6 +90,11 @@ public struct ProxySettings: Codable, Equatable, Identifiable, Sendable {
         "proxy." + id.uuidString
     }
 
+    public var address: String {
+        let host = host.withoutIPv6Brackets
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+
     public func validate() throws {
         if host.isEmpty {
             throw ProxyValidationError.emptyHost

@@ -33,7 +33,8 @@ final class ProxyGeoResolverTests: XCTestCase {
 
     func testParseIPWhoIs() throws {
         let body = #"{"ip":"203.0.113.7","success":true,"country_code":"JP","timezone":{"id":"Asia/Tokyo","utc":"+09:00"}}"#
-        let parsed = try XCTUnwrap(ProxyGeoResolver.parse(body, kind: .ipwhois))
+        let parsed = try XCTUnwrap(ProxyGeoResolver.parseObservation(body, kind: .ipwhois))
+        XCTAssertEqual(parsed.exitIP, "203.0.113.7")
         XCTAssertEqual(parsed.country, "JP")
         XCTAssertEqual(parsed.timeZone, "Asia/Tokyo")
         XCTAssertNil(ProxyGeoResolver.parse(#"{"success":false,"message":"Reserved range"}"#, kind: .ipwhois))
@@ -42,7 +43,8 @@ final class ProxyGeoResolverTests: XCTestCase {
 
     func testParseIPSB() throws {
         let body = #"{"ip":"198.51.100.2","country_code":"us","timezone":"America/New_York","organization":"Example"}"#
-        let parsed = try XCTUnwrap(ProxyGeoResolver.parse(body, kind: .ipsb))
+        let parsed = try XCTUnwrap(ProxyGeoResolver.parseObservation(body, kind: .ipsb))
+        XCTAssertEqual(parsed.exitIP, "198.51.100.2")
         XCTAssertEqual(parsed.country, "US")
         XCTAssertEqual(parsed.timeZone, "America/New_York")
         XCTAssertNil(ProxyGeoResolver.parse(#"{"country_code":"USA"}"#, kind: .ipsb))
@@ -50,7 +52,8 @@ final class ProxyGeoResolverTests: XCTestCase {
 
     func testParseCloudflareTrace() throws {
         let body = "fl=123f45\nh=www.cloudflare.com\nip=192.0.2.9\nloc=SG\ntls=TLSv1.3\n"
-        let parsed = try XCTUnwrap(ProxyGeoResolver.parse(body, kind: .cloudflareTrace))
+        let parsed = try XCTUnwrap(ProxyGeoResolver.parseObservation(body, kind: .cloudflareTrace))
+        XCTAssertEqual(parsed.exitIP, "192.0.2.9")
         XCTAssertEqual(parsed.country, "SG")
         XCTAssertNil(parsed.timeZone)
         XCTAssertNil(ProxyGeoResolver.parse("loc=XX\n", kind: .cloudflareTrace), "XX 是未知")
@@ -61,8 +64,10 @@ final class ProxyGeoResolverTests: XCTestCase {
     // MARK: - 探测顺序与回退
 
     func testLookupSuccessStopsAtFirstEndpoint() throws {
-        let fake = FakeFetch([Self.ipwhois: #"{"success":true,"country_code":"TH","timezone":{"id":"Asia/Bangkok"}}"#])
+        let fake = FakeFetch([Self.ipwhois: #"{"ip":"2001:db8::1","success":true,"country_code":"TH","timezone":{"id":"Asia/Bangkok"}}"#])
         let result = try XCTUnwrap(ProxyGeoResolver.resolve(proxy: proxy, password: nil, nodeHint: "🇯🇵 Tokyo", fetch: fake.fetch))
+        XCTAssertEqual(result.exitIP, "2001:db8::1")
+        XCTAssertEqual(ProxyGeoResult(relaunchedFrom: result.relaunchEnvironment), result)
         XCTAssertEqual(result.countryCode, "TH")
         XCTAssertEqual(result.languages, ["th-TH", "th"])
         XCTAssertEqual(result.timeZoneIdentifier, "Asia/Bangkok")

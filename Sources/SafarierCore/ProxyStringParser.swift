@@ -148,6 +148,12 @@ public enum ProxyStringParser {
         return port
     }
 
+    public static func isIPAddress(_ address: String) -> Bool {
+        guard !address.utf8.contains(0) else { return false }
+        var ipv4 = in_addr(), ipv6 = in6_addr()
+        return inet_pton(AF_INET, address, &ipv4) == 1 || inet_pton(AF_INET6, address, &ipv6) == 1
+    }
+
     static func isIPv6Host(_ text: String) -> Bool {
         var host = text[...]
         if host.first == "[", host.last == "]" { host = host.dropFirst().dropLast() }

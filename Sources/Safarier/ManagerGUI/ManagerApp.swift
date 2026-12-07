@@ -90,13 +90,13 @@ struct ManagerApp: App {
                     appDelegate.registerOpenWindow { openWindow(id: Self.mainWindowID) }
                 }
         }
-        .defaultSize(width: 1080, height: 700)
+        .defaultSize(width: 1200, height: 740)
         .commands {
             SidebarCommands()
             CommandGroup(replacing: .appInfo) {}
             CommandGroup(replacing: .help) {}
             CommandGroup(replacing: .newItem) {
-                Button("新建环境…") { model.sheet = .newProfile }
+                Button("新建环境…") { model.selection = .newProfile }
                     .keyboardShortcut("n")
                 Button("添加订阅…") { model.sheet = .newSubscription }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -105,10 +105,10 @@ struct ManagerApp: App {
             CommandMenu("环境") {
                 Button("启动浏览器") { model.selectedProfile.map(model.launch) }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(model.selectedProfile.map { model.runState($0.id) != .stopped } ?? true)
+                    .disabled(model.selectedProfile.map { !model.canLaunch($0) } ?? true)
                 Button("复制环境") { model.selectedProfile.map { _ = model.duplicate($0) } }
                     .keyboardShortcut("d", modifiers: .command)
-                    .disabled(model.selectedProfile == nil)
+                    .disabled(model.selectedProfile.map { model.hasPendingEdits($0.id) } ?? true)
                 Divider()
                 Button("刷新全部订阅") { model.refreshAllSubscriptions() }
                     .disabled(model.subscriptions.isEmpty)

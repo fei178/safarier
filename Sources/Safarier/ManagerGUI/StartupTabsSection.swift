@@ -22,7 +22,7 @@ struct StartupTabDraft: Equatable, Identifiable {
 
     func validatedTab(at index: Int) throws -> StartupTab {
         guard let webURL else {
-            throw ProfileEditorError.invalid(L10n.text("第 %lld 个启动页签的网址无效，请输入 http 或 https 网址，或删除该项。", index + 1))
+            throw ProfileEditorError.field(.startupTab(id), L10n.text("第 %lld 个启动页签的网址无效，请输入 http 或 https 网址，或删除该项。", index + 1))
         }
         return StartupTab(id: id, url: webURL, isEnabled: isEnabled)
     }
@@ -38,6 +38,7 @@ struct StartupTabsSection: View {
 
     @Binding var tabs: [StartupTabDraft]
     var showsAllValidationErrors = false
+    var validationFocusID: UUID? = nil
 
     @FocusState private var focusedTabID: UUID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -47,12 +48,13 @@ struct StartupTabsSection: View {
     @State private var undoDismissTask: Task<Void, Never>?
     @State private var outsideClickMonitor: Any?
     @State private var lastInternalActionAt: CFAbsoluteTime = 0
+    @State private var showBulkEntry = false
 
     var body: some View {
         let firstEnabledID = Self.firstEnabledID(in: tabs)
         let enabledCount = tabs.filter(\.isEnabled).count
 
-        Section {
+        ProfileFormSection {
             if tabs.isEmpty {
                 emptyStateView
             } else {
@@ -89,6 +91,7 @@ struct StartupTabsSection: View {
                         },
                         onDelete: { deleteTab(tab.id) }
                     )
+                    .id(ProfileEditorField.startupTab(tab.id))
                 }
                 addFooterRow
             }
@@ -108,6 +111,15 @@ struct StartupTabsSection: View {
             guard let previous else { return }
             animateChange {
                 Self.handleBlur(&tabs, pendingIDs: &pendingNewTabIDs, touchedIDs: &touchedIDs, blurredID: previous)
+            }
+        }
+        .onChange(of: showsAllValidationErrors ? validationFocusID : nil, initial: true) { _, fieldID in
+            if let fieldID { focusedTabID = fieldID }
+        }
+        .sheet(isPresented: $showBulkEntry) {
+            StartupTabPasteSheet { additions in
+                clearUndoSnapshot()
+                tabs.append(contentsOf: additions)
             }
         }
         .onChange(of: tabs.map(\.id)) { _, currentIDs in
@@ -173,6 +185,7 @@ struct StartupTabsSection: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                bulkEntryButton
 
                 if deletedSnapshot != nil {
                     Button("撤销删除") { undoDelete() }
@@ -195,6 +208,7 @@ struct StartupTabsSection: View {
                     .foregroundStyle(Color.accentColor)
             }
             .buttonStyle(.plain)
+            bulkEntryButton
 
             Spacer(minLength: 8)
 
@@ -222,6 +236,14 @@ struct StartupTabsSection: View {
     }
 
     // MARK: - 交互操作
+
+    private var bulkEntryButton: some View {
+        Button("粘贴多个网址…") {
+            resignActiveTextField()
+            showBulkEntry = true
+        }
+        .buttonStyle(.borderless)
+    }
 
     private func addTab() {
         lastInternalActionAt = CFAbsoluteTimeGetCurrent()
@@ -494,6 +516,60 @@ struct StartupTabsSection: View {
         if showsAll { return true }
         guard focusedID != tab.id, touchedIDs.contains(tab.id) else { return false }
         return !pendingIDs.contains(tab.id)
+    }
+}
+
+struct StartupTabPasteSheet: View {
+    let append: ([StartupTabDraft]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let result = Self.parse(text)
+        VStack(alignment: .leading, spacing: 12) {
+            Text("粘贴多个网址").font(.headline)
+            Text("每行一个网址，按顺序追加到启动页签。").foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.system(.body, design: .monospaced))
+                .focused($focused)
+                .accessibilityLabel("启动网址")
+                .padding(5)
+                .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary))
+            HStack {
+                if let firstInvalid = result.invalidLine {
+                    Text(L10n.text("第 %lld 行网址无效，请输入 http 或 https 网址。", firstInvalid))
+                        .foregroundStyle(.red)
+                } else if !result.urls.isEmpty {
+                    Text(L10n.text("将添加 %lld 个页签", result.urls.count)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("添加") {
+                    append(result.urls.map { StartupTabDraft(url: $0) })
+                    dismiss()
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+                .disabled(result.urls.isEmpty)
+            }
+        }
+        .padding(20).frame(width: 500, height: 310)
+        .onAppear { focused = true }
+    }
+
+    /// 保留原始行号和网址顺序，空行不占用页签，重复的网址允许独立编辑。
+    static func parse(_ text: String) -> (urls: [String], invalidLine: Int?) {
+        var urls: [String] = []
+        for (index, raw) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+            let url = raw.trimmingCharacters(in: .whitespaces)
+            guard !url.isEmpty else { continue }
+            guard AddressInput.webURL(for: url) != nil else { return ([], index + 1) }
+            urls.append(url)
+        }
+        return (urls, nil)
     }
 }
 

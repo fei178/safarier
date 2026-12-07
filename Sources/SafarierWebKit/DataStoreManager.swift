@@ -143,6 +143,31 @@ public final class DataStoreManager {
         }
     }
 
+    public func cookies(for profileID: UUID) async -> [HTTPCookie] {
+        Self.ensureWebKitInitialized()
+        let dataStore = WKWebsiteDataStore(forIdentifier: profileID)
+        // 独立的管理器进程首次打开持久存储时，先让 WebKit 网络进程从磁盘载入。
+        _ = await dataStore.dataRecords(ofTypes: [WKWebsiteDataTypeCookies])
+        return await dataStore.httpCookieStore.allCookies()
+    }
+
+    public func applyCookies(removing removed: [HTTPCookie], setting added: [HTTPCookie],
+                             for profileID: UUID) async throws -> [HTTPCookie] {
+        Self.ensureWebKitInitialized()
+        let dataStore = WKWebsiteDataStore(forIdentifier: profileID)
+        _ = await dataStore.dataRecords(ofTypes: [WKWebsiteDataTypeCookies])
+        let store = dataStore.httpCookieStore
+        // setCookie 的完成回调只保证当前进程可见。先确认支持落盘，再修改，供独立 Runner 重开读取。
+        let flush = SFRSymbolDecoder.decode([0x05, 0x3C, 0x36, 0x2F, 0x29, 0x32, 0x19, 0x35, 0x35, 0x31, 0x33, 0x3F, 0x29, 0x0E, 0x35, 0x1E, 0x33, 0x29, 0x31, 0x0D, 0x33, 0x2E, 0x32, 0x19, 0x35, 0x37, 0x2A, 0x36, 0x3F, 0x2E, 0x33, 0x35, 0x34, 0x12, 0x3B, 0x34, 0x3E, 0x36, 0x3F, 0x28, 0x60])
+        try await SPIRuntimeBridge.callWithVoidCompletion(flush, on: store)
+        for cookie in removed { await store.deleteCookie(cookie) }
+        await importCookies(added, to: store)
+        try await SPIRuntimeBridge.callWithVoidCompletion(flush, on: store)
+        let result = await store.allCookies()
+        withExtendedLifetime(dataStore) {}
+        return result
+    }
+
     /// 进程里还没创建过任何 WebKit API 对象时（例如命令行 Manager），直接调 `remove(forIdentifier:)`
     /// 会在 WebsiteDataStoreIO 队列里访问未初始化的主 RunLoop 而崩溃（2026-10-24 在 macOS 15.7.3 实测）。
     /// 先创建一个配置对象，让 WebKit 完成主线程初始化。
@@ -155,6 +180,7 @@ public final class DataStoreManager {
 
     /// 系统里已有的持久 data store 标识。
     public func persistentIdentifiers() async -> [UUID] {
-        await WKWebsiteDataStore.allDataStoreIdentifiers
+        Self.ensureWebKitInitialized()
+        return await WKWebsiteDataStore.allDataStoreIdentifiers
     }
 }

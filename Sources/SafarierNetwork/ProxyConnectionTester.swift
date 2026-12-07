@@ -16,6 +16,7 @@ public struct ProxyConnectionResult: Equatable, Sendable {
 
 public enum ProxyConnectionError: Error, LocalizedError {
     case missingPassword
+    case missingIPAPIKey
     case proxyDNS
     case targetDNS
     case connection
@@ -30,6 +31,7 @@ public enum ProxyConnectionError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingPassword: return L10n.text("没有找到代理认证密码，请编辑代理并重新保存密码。")
+        case .missingIPAPIKey: return L10n.text("请输入 ip-api Pro 密钥以使用 HTTPS 查询。")
         case .proxyDNS: return L10n.text("无法解析代理服务器地址。")
         case .targetDNS: return L10n.text("无法解析测试站点地址。")
         case .connection: return L10n.text("无法连接代理服务器，请检查地址、端口及服务是否开启。")
@@ -53,11 +55,32 @@ public enum ProxyConnectionTester {
         try await check(proxy: proxy, password: password, target: endpoint, certificate: nil, timeout: timeout)
     }
 
+    public static func check(proxy: ProxySettings, password: String?, service: IPLookupService, apiKey: String) async throws -> ProxyConnectionResult {
+        let url = try lookupURL(service: service, apiKey: apiKey)
+        return try await check(proxy: proxy, password: password, target: url, certificate: nil, timeout: timeout, service: service)
+    }
+
+    static func lookupURL(service: IPLookupService, apiKey: String) throws -> URL {
+        switch service {
+        case .ip2Location:
+            return URL(string: "https://api.ip2location.io/")!
+        case .ipAPI:
+            let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { throw ProxyConnectionError.missingIPAPIKey }
+            return URL(string: "https://pro.ip-api.com/json/")!.appending(queryItems: [
+                URLQueryItem(name: "fields", value: "status,query"), URLQueryItem(name: "key", value: key)
+            ])
+        case .ipFoxy:
+            return URL(string: "https://api.ipfoxy.com/sys/config/ip/get-visitor-ip")!
+        }
+    }
+
     /// 测试可注入本地 HTTPS 服务和专用 CA；产品入口始终使用系统证书校验和固定测试目标。
-    static func check(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval) async throws -> ProxyConnectionResult {
+    static func check(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval,
+                      service: IPLookupService? = nil) async throws -> ProxyConnectionResult {
         guard proxy.upstream == nil else { throw ProxyChainError.unresolvedChain }
         let worker = Task.detached {
-            try run(proxy: proxy, password: password, target: target, certificate: certificate, timeout: timeout)
+            try run(proxy: proxy, password: password, target: target, certificate: certificate, timeout: timeout, service: service)
         }
         return try await withTaskCancellationHandler {
             try await worker.value
@@ -66,7 +89,8 @@ public enum ProxyConnectionTester {
         }
     }
 
-    private static func run(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval) throws -> ProxyConnectionResult {
+    private static func run(proxy: ProxySettings, password: String?, target: URL, certificate: URL?, timeout: TimeInterval,
+                            service: IPLookupService?) throws -> ProxyConnectionResult {
         try proxy.validate()
         if proxy.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
         guard target.scheme == "https" else { throw ProxyConnectionError.invalidResponse }
@@ -113,15 +137,12 @@ public enum ProxyConnectionTester {
         }
         process.waitUntilExit()
         try Task.checkCancellation()
-        return try readResult(exitCode: process.terminationStatus, metricsURL: metricsURL, bodyURL: bodyURL)
+        return try readResult(exitCode: process.terminationStatus, metrics: String(contentsOf: metricsURL, encoding: .utf8),
+                              bodyURL: bodyURL, service: service)
     }
 
     /// 执行与结果判定分开，失败优先分类，只有 HTTPS 成功才读取并验证出口 IP。
-    private static func readResult(exitCode: Int32, metricsURL: URL, bodyURL: URL) throws -> ProxyConnectionResult {
-        try readResult(exitCode: exitCode, metrics: String(contentsOf: metricsURL, encoding: .utf8), bodyURL: bodyURL)
-    }
-
-    static func readResult(exitCode: Int32, metrics: String, bodyURL: URL) throws -> ProxyConnectionResult {
+    static func readResult(exitCode: Int32, metrics: String, bodyURL: URL, service: IPLookupService? = nil) throws -> ProxyConnectionResult {
         let metrics = metrics.split(separator: "\n")
         let status = metrics.first.flatMap { Int($0) } ?? 0
         let connectStatus = metrics.count > 1 ? Int(metrics[1]) ?? 0 : 0
@@ -140,15 +161,47 @@ public enum ProxyConnectionTester {
         }
         guard status == 200 else { throw ProxyConnectionError.http(status) }
         guard metrics.count == 3, let duration = Double(metrics[2]), duration.isFinite, duration >= 0,
-              let body = try? String(contentsOf: bodyURL, encoding: .utf8),
-              let line = body.split(separator: "\n").first(where: { $0.hasPrefix("ip=") }) else {
-            throw ProxyConnectionError.invalidResponse
-        }
-        let ip = String(line.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
-        var ipv4 = in_addr(), ipv6 = in6_addr()
-        guard inet_pton(AF_INET, ip, &ipv4) == 1 || inet_pton(AF_INET6, ip, &ipv6) == 1 else {
+              let body = try? Data(contentsOf: bodyURL),
+              let ip = exitIP(in: body, service: service)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              ProxyStringParser.isIPAddress(ip) else {
             throw ProxyConnectionError.invalidResponse
         }
         return ProxyConnectionResult(exitIP: ip, duration: duration)
+    }
+
+    static func traceIP(in body: String) -> String? {
+        body.split(whereSeparator: \.isNewline).first { $0.hasPrefix("ip=") }.map { String($0.dropFirst(3)) }
+    }
+
+    /// 仅供显式使用系统网络的环境。配置了代理的环境始终走 check(proxy:password:)。
+    public static func systemExitIP() async throws -> String {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.timeoutIntervalForRequest = timeout
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(from: endpoint)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let ip = traceIP(in: String(decoding: data, as: UTF8.self)), ProxyStringParser.isIPAddress(ip) else {
+            throw ProxyConnectionError.invalidResponse
+        }
+        return ip
+    }
+
+    private static func exitIP(in body: Data, service: IPLookupService?) -> String? {
+        guard let service else {
+            return traceIP(in: String(decoding: body, as: UTF8.self))
+        }
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return nil }
+        switch service {
+        case .ip2Location:
+            return json["ip"] as? String
+        case .ipAPI:
+            guard json["status"] as? String == "success" else { return nil }
+            return json["query"] as? String
+        case .ipFoxy:
+            guard json["code"] as? Int == 0 else { return nil }
+            return (json["data"] as? [String: Any])?["ip"] as? String
+        }
     }
 }

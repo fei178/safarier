@@ -4,6 +4,29 @@ import SafarierCore
 
 @MainActor
 final class ProxyConnectionTesterTests: XCTestCase {
+    func testSelectedLookupServicesUseTheirOwnResponseInAnAuthenticatedTunnel() async throws {
+        let fixture = try HTTPSProxyFixture()
+        defer { fixture.stop() }
+        for service in IPLookupService.allCases {
+            let result = try await fixture.check(.socks5, path: service.rawValue, service: service)
+            XCTAssertEqual(result.exitIP, "2001:db8::7")
+            do {
+                _ = try await fixture.check(.socks5, path: "trace", service: service)
+                XCTFail("不能将其他渠道的响应算作成功")
+            } catch ProxyConnectionError.invalidResponse {}
+        }
+        XCTAssertThrowsError(try ProxyConnectionTester.lookupURL(service: .ipAPI, apiKey: "  ")) {
+            guard case ProxyConnectionError.missingIPAPIKey = $0 else { return XCTFail("预期需要渠道密钥") }
+        }
+        let key = "fixture&only"
+        let url = try ProxyConnectionTester.lookupURL(service: .ipAPI, apiKey: key)
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(query?.first { $0.name == "key" }?.value, key)
+        for service in IPLookupService.allCases {
+            XCTAssertEqual(try ProxyConnectionTester.lookupURL(service: service, apiKey: key).scheme, "https")
+        }
+    }
+
     func testBothProtocolsUseAuthenticatedTunnelDespiteNoProxyEnvironment() async throws {
         let fixture = try HTTPSProxyFixture()
         defer { fixture.stop() }
@@ -150,13 +173,14 @@ final class HTTPSProxyFixture {
         }
     }
 
-    func check(_ kind: ProxyKind, password: String = "test-secret", path: String = "trace", trusted: Bool = true, timeout: TimeInterval = 5) async throws -> ProxyConnectionResult {
+    func check(_ kind: ProxyKind, password: String = "test-secret", path: String = "trace", trusted: Bool = true,
+               timeout: TimeInterval = 5, service: IPLookupService? = nil) async throws -> ProxyConnectionResult {
         let port = try XCTUnwrap(ports[kind == .socks5 ? "socks" : "http"])
         let targetPort = try XCTUnwrap(ports["https"])
         let proxy = ProxySettings(name: "Fixture", kind: kind, host: "127.0.0.1", port: port, username: "test-user")
         return try await ProxyConnectionTester.check(
             proxy: proxy, password: password, target: URL(string: "https://localhost:\(targetPort)/\(path)")!,
-            certificate: trusted ? root.appendingPathComponent("cert.pem") : nil, timeout: timeout
+            certificate: trusted ? root.appendingPathComponent("cert.pem") : nil, timeout: timeout, service: service
         )
     }
 
@@ -197,6 +221,9 @@ class Page(http.server.BaseHTTPRequestHandler):
             while not (root/'barrier-release').exists() and time.monotonic()<deadline:time.sleep(0.01)
         if self.path=='/stall':time.sleep(4)
         body=b'ip=invalid\n' if self.path=='/invalid' else b'ip=203.0.113.7\n'
+        if self.path=='/IP2Location':body=b'{"ip":"2001:db8::7"}'
+        if self.path=='/ip-api':body=b'{"status":"success","query":"2001:db8::7"}'
+        if self.path=='/IPFoxy':body=b'{"code":0,"data":{"ip":"2001:db8::7"}}'
         self.send_response(503 if self.path=='/status' else 200)
         self.send_header('Content-Length',str(len(body)));self.end_headers()
         try:self.wfile.write(body)

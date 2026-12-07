@@ -10,6 +10,22 @@ enum ProfileProxySource: Hashable {
 /// 新建与详情页共用的表单值；未完成或无效的输入只留在内存中。
 struct ProfileEditorValues: Equatable {
     var name: String
+    var accounts: [ProfileAccountDraft]
+    var accountSecrets: [UUID: String] {
+        var result: [UUID: String] = [:]
+        for draft in accounts {
+            if !draft.password.isEmpty { result[draft.newPasswordReference] = draft.password }
+            if !draft.twoFactor.isEmpty { result[draft.newTwoFactorReference] = draft.twoFactor }
+        }
+        return result
+    }
+    var groupID: UUID?
+    var tagIDs: [UUID]
+    var newOptions = ProfileOrganization()
+    var selectedNewOptions: ProfileOrganization {
+        ProfileOrganization(groups: newOptions.groups.filter { $0.id == groupID },
+                            tags: newOptions.tags.filter { tagIDs.contains($0.id) })
+    }
     var mode: ProfileMode
     var languageSource: ProfileEditorView.RegionSource
     var languages: String
@@ -19,10 +35,11 @@ struct ProfileEditorValues: Equatable {
     var outboundKind: ProfileEditorView.OutboundKind
     var proxySource: ProfileProxySource
     var proxyID: UUID?
+    var copiedProxy: ProxySettings?
     var proxyKind: ProxyKind
+    var ipLookupService: IPLookupService
     var proxyHost: String
     var proxyPort: String
-    var proxyAuthenticationEnabled: Bool
     var proxyUsername: String
     var proxyPassword: String
     var cookieText: String
@@ -38,14 +55,17 @@ struct ProfileEditorValues: Equatable {
 
     init(original: Profile?) {
         name = original?.name ?? ""
+        accounts = (original?.accounts ?? []).map { ProfileAccountDraft(account: $0) }
+        groupID = original?.groupID
+        tagIDs = original?.tagIDs ?? []
         mode = original?.mode ?? .persistent
         languageSource = original.map {
             $0.followProxyLanguages ? .proxy : $0.languages.isEmpty ? .system : .custom
-        } ?? .system
+        } ?? .proxy
         languages = original?.languages.joined(separator: ", ") ?? ""
         timeZoneSource = original.map {
             $0.followProxyTimeZone ? .proxy : $0.timeZoneIdentifier == nil ? .system : .custom
-        } ?? .system
+        } ?? .proxy
         timeZone = original?.timeZoneIdentifier ?? ""
         startupTabs = original?.startupTabs.map(StartupTabDraft.init) ?? []
         customJSON = original?.customOutboundJSON ?? CustomOutbound.defaultJSON
@@ -63,15 +83,15 @@ struct ProfileEditorValues: Equatable {
             outboundKind = .direct
             bypassSystemProxy = bypass
         case nil:
-            outboundKind = .direct
+            outboundKind = .proxy
             bypassSystemProxy = false
         }
         proxyID = original?.proxyID
         proxySource = original?.privateProxy == nil && original?.proxyID != nil ? .saved : .currentEnvironment
         proxyKind = original?.privateProxy?.kind ?? .socks5
+        ipLookupService = original?.ipLookupService ?? .ip2Location
         proxyHost = original?.privateProxy?.host ?? ""
         proxyPort = original?.privateProxy.map { String($0.port) } ?? "1080"
-        proxyAuthenticationEnabled = original?.privateProxy?.username != nil
         proxyUsername = original?.privateProxy?.username ?? ""
         proxyPassword = ""
         cookieText = ""
@@ -79,7 +99,7 @@ struct ProfileEditorValues: Equatable {
         subscriptionID = original?.subscriptionID
         nodeName = original?.nodeName
         deviceModel = original?.deviceModel
-        spi = original?.spi ?? ProfileEditorView.defaultSPI(for: .persistent)
+        spi = original?.spi ?? ProfileEditorView.defaultSPI(for: .persistent, hasProxy: true)
         hideApplePayCardStatus = original?.hideApplePayCardStatus ?? true
         notes = original?.notes ?? ""
     }
@@ -88,7 +108,6 @@ struct ProfileEditorValues: Equatable {
         proxyHost = parsed.host
         proxyPort = String(parsed.port)
         if let kind = parsed.kind { proxyKind = kind }
-        proxyAuthenticationEnabled = parsed.username != nil
         proxyUsername = parsed.username ?? ""
         proxyPassword = parsed.password ?? ""
     }
@@ -98,19 +117,60 @@ struct ProfileEditorValues: Equatable {
             throw ProxyManagementError.invalidPort
         }
         let username = proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        if proxyAuthenticationEnabled, username.isEmpty { throw ProxyManagementError.emptyUsername }
+        if !proxyPassword.isEmpty, username.isEmpty { throw ProxyManagementError.emptyUsername }
         return ProfileProxy(kind: proxyKind, host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines),
-                            port: port, username: proxyAuthenticationEnabled ? username : nil)
+                            port: port, username: username.isEmpty ? nil : username)
+    }
+
+    var proxyAddress: String? {
+        guard let port = Int(proxyPort) else { return nil }
+        let settings = ProxySettings(name: "", kind: proxyKind,
+                                     host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+        guard (try? settings.validate()) != nil else { return nil }
+        return settings.address
+    }
+
+    mutating func copyProxyParameters(from proxy: ProxySettings) {
+        guard proxy.upstream == nil else { return }
+        copiedProxy = proxy
+        proxyKind = proxy.kind
+        proxyHost = proxy.host
+        proxyPort = String(proxy.port)
+        proxyUsername = proxy.username ?? ""
+        proxyPassword = ""
+        proxySource = .currentEnvironment
+    }
+
+    func outbound() throws -> Profile.Outbound {
+        switch outboundKind {
+        case .custom:
+            return .customSingbox(customJSON)
+        case .direct:
+            return .direct(bypassSystemProxy: bypassSystemProxy)
+        case .proxy:
+            if proxySource == .currentEnvironment {
+                return .privateProxy(try privateProxy())
+            } else if let proxyID {
+                return .proxy(proxyID)
+            } else {
+                throw ProfileEditorError.field(.proxy, L10n.text("请选择代理。"))
+            }
+        case .node:
+            guard let subscriptionID, let nodeName else {
+                throw ProfileEditorError.field(self.subscriptionID == nil ? .subscription : .node, L10n.text("请选择订阅和节点。"))
+            }
+            return .subscriptionNode(subscriptionID: subscriptionID, nodeName: nodeName)
+        }
     }
 
     func profile(original: Profile?) throws -> Profile {
         let tabs = try startupTabs.enumerated().map { try $0.element.validatedTab(at: $0.offset) }
 
         if outboundKind == .direct, languageSource == .proxy || timeZoneSource == .proxy {
-            throw ProfileEditorError.invalid(L10n.text("「跟随代理」需要选择独立代理或订阅节点。"))
+            throw ProfileEditorError.field(languageSource == .proxy ? .languageSource : .timeZoneSource, L10n.text("「跟随代理」需要选择独立代理或订阅节点。"))
         }
-        if let message = ProfileEditorView.customRegionError(languageSource: languageSource, languages: languages, timeZoneSource: timeZoneSource, timeZone: timeZone) {
-            throw ProfileEditorError.invalid(message)
+        if let issue = ProfileEditorView.customRegionIssue(languageSource: languageSource, languages: languages, timeZoneSource: timeZoneSource, timeZone: timeZone) {
+            throw ProfileEditorError.field(issue.field, issue.message)
         }
 
         var profile = original ?? Profile(name: name, mode: mode)
@@ -123,25 +183,11 @@ struct ProfileEditorValues: Equatable {
         let zone = timeZone.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.timeZoneIdentifier = timeZoneSource != .custom || zone.isEmpty ? nil : zone
         profile.startupTabs = tabs
-        switch outboundKind {
-        case .custom:
-            profile.setOutbound(.customSingbox(customJSON))
-        case .direct:
-            profile.setOutbound(.direct(bypassSystemProxy: bypassSystemProxy))
-        case .proxy:
-            if proxySource == .currentEnvironment {
-                profile.setOutbound(.privateProxy(try privateProxy()))
-            } else if let proxyID {
-                profile.setOutbound(.proxy(proxyID))
-            } else {
-                throw ProfileEditorError.invalid(L10n.text("请选择代理。"))
-            }
-        case .node:
-            guard let subscriptionID, let nodeName else {
-                throw ProfileEditorError.invalid(L10n.text("请选择订阅和节点。"))
-            }
-            profile.setOutbound(.subscriptionNode(subscriptionID: subscriptionID, nodeName: nodeName))
-        }
+        profile.setOutbound(try outbound())
+        profile.groupID = groupID
+        profile.tagIDs = tagIDs
+        profile.accounts = try accounts.map { try $0.validated() }
+        profile.ipLookupService = ipLookupService
         profile.deviceModel = deviceModel
         profile.spi = spi
         profile.hideApplePayCardStatus = hideApplePayCardStatus
@@ -152,25 +198,86 @@ struct ProfileEditorValues: Equatable {
     }
 }
 
+enum ProfileEditorSection: CaseIterable {
+    case basics, network, accounts, region, device, tabs
+
+    var title: String {
+        switch self {
+        case .basics: return L10n.text("基础设置")
+        case .accounts: return L10n.text("账号平台")
+        case .network: return L10n.text("网络")
+        case .region: return L10n.text("区域与语言")
+        case .device: return L10n.text("机型与隐私")
+        case .tabs: return L10n.text("启动页签")
+        }
+    }
+
+}
+
+enum ProfileEditorField: Hashable {
+    case name, notes, mode, cookieText, cookieDomain, accounts
+    case outbound, proxy, host, port, username, password, subscription, node, json
+    case languages, timeZone, languageSource, timeZoneSource
+    case device, startupTabs, startupTab(UUID)
+
+    var section: ProfileEditorSection {
+        switch self {
+        case .name, .notes, .mode, .cookieText, .cookieDomain: return .basics
+        case .outbound, .proxy, .host, .port, .username, .password, .subscription, .node, .json: return .network
+        case .languages, .timeZone, .languageSource, .timeZoneSource: return .region
+        case .accounts: return .accounts
+        case .device: return .device
+        case .startupTabs, .startupTab: return .tabs
+        }
+    }
+
+    static func containing(_ error: Error, values: ProfileEditorValues) -> Self? {
+        switch error {
+        case is ProfileAccountError: return .accounts
+        case ProfileEditorError.field(let field, _): return field
+        case ProfileValidationError.emptyName, ProfileValidationError.nameTooLong: return .name
+        case CookieImportError.missingDomain, CookieImportError.invalidDomain: return .cookieDomain
+        case is CookieImportError: return .cookieText
+        case is ProfileCookieError: return .cookieText
+        case ProfileValidationError.invalidLanguageTag: return .languages
+        case ProfileValidationError.unknownTimeZone: return .timeZone
+        case ProfileValidationError.unknownDeviceModel: return .device
+        case ProfileValidationError.invalidStartupTab(let position):
+            return values.startupTabs.indices.contains(position - 1) ? .startupTab(values.startupTabs[position - 1].id) : nil
+        case ProxyValidationError.emptyHost, ProxyValidationError.invalidHost: return .host
+        case ProxyManagementError.invalidPort, ProxyValidationError.invalidPort: return .port
+        case ProxyManagementError.emptyUsername: return .username
+        case ProxyManagementError.missingPassword: return .password
+        case is CustomOutboundError, is SingboxProcessError: return .json
+        case ProfileValidationError.missingNodeName: return .node
+        case ProfileValidationError.conflictingOutbound: return .outbound
+        default: return nil
+        }
+    }
+}
+
 enum ProfileEditorError: LocalizedError {
-    case invalid(String)
+    case field(ProfileEditorField, String)
     case changedExternally
 
     var errorDescription: String? {
         switch self {
-        case .invalid(let message): return message
+        case .field(_, let message): return message
         case .changedExternally: return L10n.text("环境已在其他位置修改，请先还原为最新设置，再重新编辑。")
         }
     }
 }
 
-/// 由管理器按环境 ID 保留，切换详情页不会丢失草稿；新建表单独立持有。
+/// 管理器按环境保留草稿，新建页使用独立草稿。
 @MainActor
 final class ProfileEditorState: ObservableObject {
     @Published var values: ProfileEditorValues
     @Published private(set) var original: Profile?
+    private(set) var errorField: ProfileEditorField?
+    var errorSection: ProfileEditorSection? { errorField?.section }
     @Published var errorText: String?
     @Published private(set) var isSaving = false
+    @Published var cookieDraft: ProfileCookieDraft?
     var userToggledWebRTC = false
 
     init(original: Profile?) {
@@ -178,19 +285,11 @@ final class ProfileEditorState: ObservableObject {
         values = ProfileEditorValues(original: original)
     }
 
-    func copyForEditing() -> ProfileEditorState {
-        let draft = ProfileEditorState(original: original)
-        draft.values = values
-        draft.userToggledWebRTC = userToggledWebRTC
-        draft.errorText = errorText
-        return draft
-    }
-
     var hasChanges: Bool {
         guard let original else { return true }
-        return (try? values.profile(original: original)) != original
+        return cookieDraft?.changed.isEmpty == false || (try? values.profile(original: original)) != original
             || (values.outboundKind == .proxy && values.proxySource == .currentEnvironment
-                && values.proxyAuthenticationEnabled && !values.proxyPassword.isEmpty)
+                && !values.proxyPassword.isEmpty)
             || !values.cookieText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -206,8 +305,10 @@ final class ProfileEditorState: ObservableObject {
 
     private func accept(_ profile: Profile) {
         original = profile
+        cookieDraft = nil
         values = ProfileEditorValues(original: profile)
         userToggledWebRTC = false
+        errorField = nil
         errorText = nil
     }
 
@@ -216,23 +317,40 @@ final class ProfileEditorState: ObservableObject {
               executableURL: URL = SingboxProcessManager.defaultExecutableURL) async -> Bool {
         guard !isSaving else { return false }
         errorText = nil
+        errorField = nil
         isSaving = true
         defer { isSaving = false }
         do {
             let profile = try values.profile(original: original)
             let rawCookies = values.cookieText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cookieResult = original == nil && !rawCookies.isEmpty
+            let cookieResult = !rawCookies.isEmpty
                 ? try CookieImportParser.parse(rawCookies, defaultDomain: values.cookieDomain)
                 : nil
-            let pendingCookies = cookieResult.map { _ in
-                PendingCookieImport(raw: rawCookies, targetDomain: values.cookieDomain)
+            var draft = cookieDraft ?? ProfileCookieDraft()
+            if let cookieResult { draft.merge(cookieResult.cookies) }
+            let isNew = original == nil
+            var pendingCookies: PendingCookieImport?
+            if isNew {
+                if cookieDraft == nil, cookieResult != nil {
+                    pendingCookies = PendingCookieImport(raw: rawCookies, targetDomain: values.cookieDomain)
+                } else {
+                    pendingCookies = try ProfileCookieSnapshot(pending: draft.entries).encodedPending()
+                }
             }
-            try await model.saveValidated(profile, isNew: original == nil, executableURL: executableURL,
-                                          expectedProfile: original, selectSavedProfile: selectSavedProfile,
-                                          privateProxyPassword: values.proxyPassword.isEmpty ? nil : values.proxyPassword,
-                                          pendingCookieImport: pendingCookies)
+            func saveMetadata() async throws {
+                try await model.saveValidated(profile, isNew: isNew, executableURL: executableURL,
+                                              expectedProfile: original, selectSavedProfile: selectSavedProfile,
+                                              privateProxyPassword: try model.profileProxyPassword(for: values),
+                                              pendingCookieImport: pendingCookies, creating: values.selectedNewOptions, accountSecrets: values.accountSecrets)
+            }
+            if !isNew && !draft.changed.isEmpty {
+                guard cookieDraft != nil else { throw ProfileCookieError.unavailable }
+                try await model.saveWithCookies(draft, for: profile, saveMetadata: saveMetadata)
+            } else {
+                try await saveMetadata()
+            }
             accept(model.profile(profile.id) ?? profile)
-            if let cookieResult {
+            if isNew, let cookieResult {
                 let detail = cookieResult.skippedCount == 0
                     ? L10n.text("首次启动时将导入 %lld 条 Cookie。", cookieResult.cookies.count)
                     : L10n.text("首次启动时将导入 %lld 条 Cookie，跳过 %lld 条无效项。", cookieResult.cookies.count, cookieResult.skippedCount)
@@ -244,6 +362,7 @@ final class ProfileEditorState: ObservableObject {
             errorText = ProfileEditorError.changedExternally.localizedDescription
             return false
         } catch {
+            errorField = ProfileEditorField.containing(error, values: values)
             errorText = DisplayText.describe(error)
             return false
         }

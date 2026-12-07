@@ -7,10 +7,16 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
     public struct Document: Codable {
         public var version: Int
         public var records: [Record]
+        var profileNumbers: ProfileNumbers?
+        var organization: ProfileOrganization?
+        var lastIPs: [String: String]?
     }
 
     // 旧版不认识链式代理与环境专属代理；其它记录仍使用版本 1。
-    public static var currentVersion: Int { Record.self == ProxySettings.self || Record.self == Profile.self ? 2 : 1 }
+    public static var currentVersion: Int {
+        if Record.self == Profile.self { return 5 }
+        return Record.self == ProxySettings.self ? 2 : 1
+    }
 
     public let fileURL: URL
     private let privateFile: Bool
@@ -21,13 +27,20 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
     }
 
     public func load() throws -> [Record] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
-        let data = try Data(contentsOf: fileURL)
-        return try Self.decode(data)
+        try loadDocument().records
+    }
+
+    func loadDocument() throws -> Document {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return Document(version: 1, records: []) }
+        return try Self.decodeDocument(Data(contentsOf: fileURL))
     }
 
     public func save(_ records: [Record]) throws {
-        let data = try Self.encode(records)
+        try save(records, profileNumbers: nil)
+    }
+
+    func save(_ records: [Record], profileNumbers: ProfileNumbers?, organization: ProfileOrganization? = nil, lastIPs: [String: String]? = nil) throws {
+        let data = try Self.encode(records, profileNumbers: profileNumbers, organization: organization, lastIPs: lastIPs)
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -40,6 +53,10 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
     }
 
     public static func encode(_ records: [Record]) throws -> Data {
+        try encode(records, profileNumbers: nil)
+    }
+
+    private static func encode(_ records: [Record], profileNumbers: ProfileNumbers?, organization: ProfileOrganization? = nil, lastIPs: [String: String]? = nil) throws -> Data {
         let encoder = JSONEncoder()
         // 用默认的参考日秒数（Double）：能精确往返。ISO 8601 会丢掉秒以下精度，读回的记录就不再相等。
         encoder.dateEncodingStrategy = .deferredToDate
@@ -47,17 +64,36 @@ public final class JSONDocumentStore<Record: Codable & Sendable>: @unchecked Sen
         // 旧版忽略未知字段，含新代理配置时用文档版本阻止它误判出站方式。
         let hasUpstream = (records as? [ProxySettings])?.contains { $0.upstream != nil } == true
         let hasPrivateProxy = (records as? [Profile])?.contains { $0.privateProxy != nil } == true
-        return try encoder.encode(Document(version: hasUpstream || hasPrivateProxy ? 2 : 1, records: records))
+        if let profiles = records as? [Profile], profiles.contains(where: { !$0.accounts.isEmpty }) {
+            let numbers = try profileNumbers ?? ProfileNumbers(existing: profiles)
+            return try encoder.encode(Document(version: 5, records: records, profileNumbers: numbers,
+                                               organization: organization ?? .init(), lastIPs: lastIPs))
+        }
+        let version = organization != nil ? 4 : profileNumbers != nil ? 3 : (hasUpstream || hasPrivateProxy ? 2 : 1)
+        return try encoder.encode(Document(version: version, records: records, profileNumbers: profileNumbers, organization: organization, lastIPs: lastIPs))
     }
 
     public static func decode(_ data: Data) throws -> [Record] {
+        try decodeDocument(data).records
+    }
+
+    private static func decodeDocument(_ data: Data) throws -> Document {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .deferredToDate
         let document = try decoder.decode(Document.self, from: data)
         guard document.version <= currentVersion else {
             throw StoreError.unsupportedVersion(document.version)
         }
-        return document.records
+        if document.version >= 3, let profiles = document.records as? [Profile] {
+            guard let numbers = document.profileNumbers, numbers.matches(profiles) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        if document.version >= 4, let profiles = document.records as? [Profile] {
+            guard let organization = document.organization else { throw CocoaError(.fileReadCorruptFile) }
+            try organization.validate(profiles: profiles)
+        }
+        return document
     }
 
     public enum StoreError: Error, Equatable {

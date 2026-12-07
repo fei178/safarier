@@ -3,6 +3,7 @@ import SafarierNetwork
 
 struct CustomOutboundJSONEditor: View {
     @Binding var json: String
+    var profileFocus: FocusState<ProfileEditorField?>.Binding?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -11,7 +12,13 @@ struct CustomOutboundJSONEditor: View {
                 Spacer()
                 Button("恢复 SOCKS5 模板") { json = CustomOutbound.defaultJSON }
             }
-            TextEditor(text: $json)
+            Group {
+                if let profileFocus {
+                    TextEditor(text: $json).focused(profileFocus, equals: .json)
+                } else {
+                    TextEditor(text: $json)
+                }
+            }
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
                 .frame(minHeight: 190)

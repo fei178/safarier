@@ -68,9 +68,9 @@ final class ProxyChainTests: XCTestCase {
         let profiles = try JSONDocumentStore<Profile>.encode([privateProfile])
         XCTAssertEqual(try JSONDecoder().decode(JSONDocumentStore<Profile>.Document.self, from: profiles).version, 2)
         XCTAssertEqual(try JSONDocumentStore<Profile>.decode(profiles), [privateProfile])
-        let futureProfiles = try JSONEncoder().encode(JSONDocumentStore<Profile>.Document(version: 3, records: []))
+        let futureProfiles = try JSONEncoder().encode(JSONDocumentStore<Profile>.Document(version: 6, records: []))
         XCTAssertThrowsError(try JSONDocumentStore<Profile>.decode(futureProfiles)) {
-            XCTAssertEqual($0 as? JSONDocumentStore<Profile>.StoreError, .unsupportedVersion(3))
+            XCTAssertEqual($0 as? JSONDocumentStore<Profile>.StoreError, .unsupportedVersion(6))
         }
         let unchanged = try JSONDecoder().decode(JSONDocumentStore<Profile>.Document.self,
                                                  from: JSONDocumentStore<Profile>.encode([]))

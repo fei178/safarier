@@ -303,10 +303,10 @@ extension ManagerCLI {
         }
         if profile.privateProxy?.username != nil {
             try removingPrivatePassword(for: id, from: credentials) {
-                try workspace.profiles.delete(id: id)
+                try workspace.profiles.delete(id: id, credentials: credentials)
             }
         } else {
-            try workspace.profiles.delete(id: id)
+            try workspace.profiles.delete(id: id, credentials: credentials)
         }
         workspace.removeRunnerArtifacts(for: id)
         if purge {

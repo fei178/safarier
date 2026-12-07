@@ -185,11 +185,35 @@ enum RunnerMain {
                 controller = session
                 app.delegate = session
                 session.scheduleStart(urls: spec.startURLs, background: spec.background)
+                recordLastIP(profile: profile, proxy: proxy, resolvedIP: resolvedGeo?.exitIP, workspace: workspace)
             }
             app.run()
             exit(0)
         } catch {
             fail(L10n.text("Runner 启动失败：%@", String(describing: error)))
+        }
+    }
+
+    private static func recordLastIP(profile: Profile, proxy: ProxySettings?, resolvedIP: String?, workspace: SafarierWorkspace) {
+        Task.detached {
+            let ip: String
+            do {
+                if let resolvedIP {
+                    ip = resolvedIP
+                } else if let proxy {
+                    let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
+                    let password = proxy.username == nil ? nil : try KeychainCredentialStore().password(forKey: key)
+                    ip = try await ProxyConnectionTester.check(proxy: proxy, password: password).exitIP
+                } else if profile.outbound == .direct(bypassSystemProxy: false) {
+                    ip = try await ProxyConnectionTester.systemExitIP()
+                } else { return }
+            } catch { return } // 保留上次成功的出口，网络探测失败不阻塞浏览窗口。
+            do {
+                try workspace.profiles.recordLastIP(ip, for: profile.id)
+                ProfilesSyncNotification.post(scope: ProfilesSyncNotification.workspaceScope(for: workspace.root))
+            } catch {
+                FileHandle.standardError.write(Data("[profile] 无法保存上次 IP\n".utf8))
+            }
         }
     }
 

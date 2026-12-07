@@ -8,12 +8,23 @@ public enum ProfileMode: String, Codable, Sendable, CaseIterable {
     case ephemeral
 }
 
+/// 环境表单中「检查代理」所用的出口 IP 查询渠道。
+public enum IPLookupService: String, Codable, Sendable, CaseIterable {
+    case ip2Location = "IP2Location"
+    case ipAPI = "ip-api"
+    case ipFoxy = "IPFoxy"
+}
+
 /// 本地环境配置。独立代理、订阅节点、自定义 sing-box 出站互斥。
 public struct Profile: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var name: String
     public var mode: ProfileMode
     public var privateProxy: ProfileProxy?
+    public var accounts: [ProfilePlatformAccount]
+    public var groupID: UUID?
+    public var tagIDs: [UUID]
+    public var ipLookupService: IPLookupService
     public var proxyID: UUID?
     public let createdAt: Date
     /// BCP-47 语言标签，如 ["en-US", "en"]；空数组按有效时区匹配，没有地区时区时跟随系统。
@@ -142,13 +153,19 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         customOutboundJSON: String? = nil,
         bypassSystemProxy: Bool = false,
         hideApplePayCardStatus: Bool = true,
-        startupTabs: [StartupTab]? = nil
+        startupTabs: [StartupTab]? = nil,
+        ipLookupService: IPLookupService = .ip2Location,
+        groupID: UUID? = nil, tagIDs: [UUID] = [], accounts: [ProfilePlatformAccount] = []
     ) {
         let hasProxy = privateProxy != nil || proxyID != nil || subscriptionID != nil || !(customOutboundJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         self.id = id
         self.name = name
         self.mode = mode
         self.privateProxy = privateProxy
+        self.groupID = groupID
+        self.tagIDs = tagIDs
+        self.accounts = accounts
+        self.ipLookupService = ipLookupService
         self.proxyID = proxyID
         self.createdAt = createdAt
         self.languages = languages
@@ -171,6 +188,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         case id, name, mode, privateProxy, proxyID, createdAt, languages, timeZoneIdentifier, startURL, notes, spi
         case subscriptionID, nodeName, deviceModel, followProxyLanguages, followProxyTimeZone
         case customOutboundJSON, bypassSystemProxy, hideApplePayCardStatus, startupTabs
+        case ipLookupService, groupID, tagIDs, accounts
     }
 
     public init(from decoder: Decoder) throws {
@@ -179,6 +197,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         name = try container.decode(String.self, forKey: .name)
         mode = try container.decode(ProfileMode.self, forKey: .mode)
         privateProxy = try container.decodeIfPresent(ProfileProxy.self, forKey: .privateProxy)
+        groupID = try container.decodeIfPresent(UUID.self, forKey: .groupID)
+        accounts = try container.decodeIfPresent([ProfilePlatformAccount].self, forKey: .accounts) ?? []
+        tagIDs = try container.decodeIfPresent([UUID].self, forKey: .tagIDs) ?? []
+        ipLookupService = try container.decodeIfPresent(IPLookupService.self, forKey: .ipLookupService) ?? .ip2Location
         proxyID = try container.decodeIfPresent(UUID.self, forKey: .proxyID)
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         languages = try container.decodeIfPresent([String].self, forKey: .languages) ?? []
@@ -209,6 +231,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         try container.encode(name, forKey: .name)
         try container.encode(mode, forKey: .mode)
         try container.encodeIfPresent(privateProxy, forKey: .privateProxy)
+        try container.encodeIfPresent(groupID, forKey: .groupID)
+        if !accounts.isEmpty { try container.encode(accounts, forKey: .accounts) }
+        if !tagIDs.isEmpty { try container.encode(tagIDs, forKey: .tagIDs) }
+        try container.encode(ipLookupService, forKey: .ipLookupService)
         try container.encodeIfPresent(proxyID, forKey: .proxyID)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(languages, forKey: .languages)
@@ -256,11 +282,16 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
             subscriptionID: subscriptionID, nodeName: nodeName, deviceModel: deviceModel,
             customOutboundJSON: customOutboundJSON, bypassSystemProxy: bypassSystemProxy,
             hideApplePayCardStatus: hideApplePayCardStatus,
-            startupTabs: startupTabs.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) }
+            startupTabs: startupTabs.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) },
+            ipLookupService: ipLookupService, groupID: groupID, tagIDs: tagIDs, accounts: accounts
         )
     }
 
     public func validate() throws {
+        guard Set(accounts.map(\.id)).count == accounts.count,
+              accounts.allSatisfy({ ProfilePlatformAccount.domain($0.platform) == $0.platform }) else {
+            throw ProfileAccountError.invalidPlatform
+        }
         if let privateProxy {
             guard proxyID == nil, subscriptionID == nil, nodeName == nil, customOutboundJSON == nil, !bypassSystemProxy else {
                 throw ProfileValidationError.conflictingOutbound

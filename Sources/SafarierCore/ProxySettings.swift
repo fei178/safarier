@@ -11,6 +11,8 @@ public struct ProfileProxy: Codable, Equatable, Sendable {
     public var host: String
     public var port: Int
     public var username: String?
+    /// 未换过钥匙串项时为 nil，继续使用原来的 UUID 键。
+    public var passwordRevision: UUID?
 
     public init(kind: ProxyKind, host: String, port: Int, username: String? = nil) {
         self.kind = kind
@@ -25,6 +27,10 @@ public struct ProfileProxy: Codable, Equatable, Sendable {
 
     public static func credentialKey(for profileID: UUID) -> String {
         "profile-proxy." + profileID.uuidString
+    }
+
+    public func credentialKey(for profileID: UUID) -> String {
+        Self.credentialKey(for: profileID) + (passwordRevision.map { "." + $0.uuidString } ?? "")
     }
 }
 
@@ -65,6 +71,7 @@ public struct ProxySettings: Codable, Equatable, Identifiable, Sendable {
     public var host: String
     public var port: Int
     public var username: String?
+    public var passwordRevision: UUID?
     public var upstream: ProxyUpstream?
 
     public init(
@@ -87,7 +94,7 @@ public struct ProxySettings: Codable, Equatable, Identifiable, Sendable {
 
     /// 密码在 `CredentialStore` 中的 key。
     public var credentialKey: String {
-        "proxy." + id.uuidString
+        "proxy." + id.uuidString + (passwordRevision.map { "." + $0.uuidString } ?? "")
     }
 
     public var address: String {

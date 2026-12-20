@@ -70,6 +70,14 @@ enum BrowserContextMenu {
             search.action = #selector(BrowserWebView.searchWebForSelection(_:))
         }
 
+        if let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == ID.paste }),
+           let controller = target.navigationDelegate as? BrowserWindowController, controller.loginHost != nil,
+           !menu.items.contains(where: { $0.action == #selector(BrowserActions.autofillLogin(_:)) }) {
+            let fill = action(L10n.text("自动填充账号与密码"), #selector(BrowserActions.autofillLogin(_:)))
+            fill.target = controller
+            fill.image = NSImage(systemSymbolName: "key", accessibilityDescription: nil)
+            menu.insertItem(fill, at: index + 1)
+        }
         addPageActions(to: menu)
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 编出 Universal（arm64 + x86_64）release 二进制，组装 dist/Safarier.app 并做本机 ad-hoc 签名。
+# 编出 Universal（arm64 + x86_64）release 二进制，组装 dist/起源浏览器.app 并做本机 ad-hoc 签名。
 # Apple 芯片和 Intel 的 Mac 都能用。只在 Mac mini 上跑（需要 Xcode 工具链：多架构 swift build 和 lipo）。
 # 环境变量：SAFARIER_VERSION 覆盖版本号（默认 1.6.0），SAFARIER_BUILD 覆盖构建号（默认 git 提交数），
 #           SINGBOX_DIR 覆盖自带 sing-box 的目录（默认 .build/sing-box，由 scripts/build-singbox.sh 在编译机上编出来）。
@@ -11,8 +11,9 @@ ROOT="$PWD"
 VERSION="${SAFARIER_VERSION:-1.6.0}"
 BUILD="${SAFARIER_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 TARGET_ARCH="${SAFARIER_ARCH:-universal}"
+APP_NAME="起源浏览器"
 BUNDLE_ID="sh.safarier.app"
-APP="${SAFARIER_APP_OUT:-$ROOT/dist/Safarier.app}"
+APP="${SAFARIER_APP_OUT:-$ROOT/dist/$APP_NAME.app}"
 SINGBOX_DIR="${SINGBOX_DIR:-$ROOT/.build/sing-box}"
 MIERU_DIR="${MIERU_DIR:-$ROOT/.build/mieru}"
 
@@ -39,7 +40,7 @@ write_info_plist() {
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>Safarier</string>
+	<string>${APP_NAME}</string>
 	<key>CFBundleExecutable</key>
 	<string>Safarier</string>
 	<key>CFBundleIconFile</key>
@@ -53,7 +54,7 @@ write_info_plist() {
 $(printf '\t\t<string>%s</string>\n' "${LOCALIZATIONS[@]}")
 	</array>
 	<key>CFBundleName</key>
-	<string>Safarier</string>
+	<string>${APP_NAME}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -65,13 +66,13 @@ $(printf '\t\t<string>%s</string>\n' "${LOCALIZATIONS[@]}")
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSCameraUsageDescription</key>
-	<string>网页请求使用摄像头时（例如视频会议），Safarier 会先询问你。</string>
+	<string>网页请求使用摄像头时（例如视频会议），${APP_NAME}会先询问你。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>网页请求使用麦克风时（例如视频会议），Safarier 会先询问你。</string>
+	<string>网页请求使用麦克风时（例如视频会议），${APP_NAME}会先询问你。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Safarier</string>
+	<string>${APP_NAME}</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>
@@ -169,6 +170,8 @@ cp "$SINGBOX_DIR/LICENSE" "$SINGBOX_DIR/COPYING" "$SINGBOX_DIR/SOURCE" "$APP/Con
 cp "$MIERU_DIR/LICENSE" "$MIERU_DIR/SOURCE" "$APP/Contents/Resources/ThirdParty/mieru/"
 mkdir -p "$APP/Contents/Resources/ThirdParty/Yams"
 cp "$ROOT/.build/checkouts/Yams/LICENSE" "$APP/Contents/Resources/ThirdParty/Yams/"
+mkdir -p "$APP/Contents/Resources/ThirdParty/FluentEmoji"
+cp "$ROOT/Resources/ThirdParty/FluentEmoji/LICENSE" "$APP/Contents/Resources/ThirdParty/FluentEmoji/"
 
 # 界面翻译：主 Bundle 的 Resources 下按语言放 .lproj，没写的语言回落到开发区域 zh-Hans。
 for lproj in "$ROOT"/Resources/*.lproj; do

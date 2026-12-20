@@ -174,17 +174,26 @@ private final class SheetXML: NSObject, XMLParserDelegate {
         if collectingText { inline += string }
     }
 
+    // Excel 用 _x005F_ 保护正文里的 _xHHHH_。只解码一遍，以免改变密码中的字面量。
+    private func cellText() -> String {
+        guard inline.contains("_") else { return inline }
+        return inline.replacing(#/_[xX]([0-9a-fA-F]{4})_/#) { match in
+            guard let code = UInt32(match.1, radix: 16), let scalar = UnicodeScalar(code) else { return String(match.0) }
+            return String(scalar)
+        }
+    }
+
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
         switch (part, name.split(separator: ":").last ?? "") {
         case (_, "t"): collectingText = false
         case (_, "rPh"): phonetic = false
-        case (.strings, "si"): strings.append(inline)
+        case (.strings, "si"): strings.append(cellText())
         case (.rows, "v"): collectingValue = false
         case (.rows, "c"):
             if cellType == "s" {
                 guard let n = Int(value), strings.indices.contains(n) else { failure = .format; parser.abortParsing(); return }
                 value = strings[n]
-            } else if cellType == "inlineStr" { value = inline }
+            } else if cellType == "inlineStr" { value = cellText() }
             else if cellType == "e" || (hasFormula && value.isEmpty) {
                 failure = ProfileImportError(L10n.text("第 %lld 行包含错误或未计算的公式，请在 Excel 中转为值。", row))
                 parser.abortParsing(); return

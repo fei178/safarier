@@ -20,7 +20,8 @@ enum RunnerMain {
         do {
             let spec = try RunnerLaunchSpec.parse(arguments, environment: ProcessInfo.processInfo.environment)
             let workspace = try SafarierWorkspace.default()
-            guard let profile = try workspace.profiles.record(id: spec.profileID) else {
+            let snapshot = try workspace.profiles.organizedProfiles()
+            guard let profile = snapshot.profiles.first(where: { $0.id == spec.profileID }) else {
                 fail(L10n.text("找不到 profile %@", spec.profileID.uuidString))
             }
             try profile.validate()
@@ -37,6 +38,7 @@ enum RunnerMain {
             var proxy: ProxySettings?
             var outbound: [String: Any] = ["kind": "direct"]
             var outboundDescription = L10n.text("直连")
+            var proxyType: String?
             var nodeHint: String?
 
             switch profile.outbound {
@@ -66,6 +68,7 @@ enum RunnerMain {
                 }
 
             case .privateProxy(let privateProxy):
+                proxyType = DisplayText.proxyKind(privateProxy.kind)
                 proxy = privateProxy.settings(for: profile.id)
                 outbound = ["kind": "privateProxy", "name": privateProxy.host]
                 outboundDescription = L10n.text("环境代理（%@ %@:%lld）", privateProxy.kind.rawValue, privateProxy.host, privateProxy.port)
@@ -73,6 +76,7 @@ enum RunnerMain {
             case .proxy(let proxyID):
                 proxy = try workspace.proxies.record(id: proxyID)
                 if let saved = proxy {
+                    proxyType = DisplayText.proxyKind(saved.kind)
                     outbound = ["kind": "proxy", "name": saved.name]
                     outboundDescription = L10n.text("代理「%@」（%@ %@:%lld）", saved.name, saved.kind.rawValue, saved.host, saved.port)
                     if let chain = try ProxyChainBuilder.resolve(saved, in: workspace, credentials: KeychainCredentialStore()) {
@@ -101,6 +105,7 @@ enum RunnerMain {
 
             case .subscriptionNode:
                 if let bound = try workspace.boundNode(for: profile) {
+                    proxyType = DisplayText.nodeType(bound.node.type)
                     nodeHint = bound.node.name
                     let local = try startSingbox(profileID: profile.id, workspace: workspace) {
                         try $0.start(profileID: profile.id, node: bound.node)
@@ -121,6 +126,8 @@ enum RunnerMain {
                 }
             }
 
+            let startup = try startupCredentials(profile: effectiveProfile, proxy: proxy, source: KeychainCredentialStore())
+
             // 原生引擎接口只在 profile（或本次 --spi）显式开启时才碰；公开适配器先写结论，SPI 适配器再覆盖。
             var spiFeatures = spec.spiOverride ?? profile.spi
 
@@ -128,7 +135,7 @@ enum RunnerMain {
             var resolvedGeo: ProxyGeoResult?
             if profile.followProxyLanguages || profile.followProxyTimeZone {
                 // 重新启动过的 Runner 直接使用上一次的解析结果，用完清掉环境变量，不再传给子进程。
-                let resolved = resolveFollowProxy(profile: profile, proxy: proxy, nodeHint: nodeHint)
+                let resolved = resolveFollowProxy(proxy: proxy, password: startup.password, nodeHint: nodeHint)
                 resolvedGeo = resolved
                 for key in ProcessInfo.processInfo.environment.keys where key.hasPrefix("SAFARIER_GEO_") { unsetenv(key) }
                 if let resolved {
@@ -160,7 +167,7 @@ enum RunnerMain {
                 PublicAPIPrivacyAdapter(),
                 SPIPrivacyAdapter(features: spiFeatures, diagnostics: diagnostics),
             ])
-            let factory = WebViewConfigurationFactory(credentials: KeychainCredentialStore(), privacy: privacy, extensionWorkspace: workspace)
+            let factory = WebViewConfigurationFactory(credentials: startup.store, privacy: privacy, extensionWorkspace: workspace)
             var output = try factory.make(profile: effectiveProfile, proxy: proxy)
             if let displayState { output.report.set(displayState, for: .displayCapabilities) }
 
@@ -180,34 +187,72 @@ enum RunnerMain {
                 probe.start()
             } else {
                 app.setActivationPolicy(.regular)
+                if let icon = NSImage(named: "AppIcon") { app.applicationIconImage = icon }
                 app.mainMenu = BrowserMenu.make()
                 let session = BrowserSession(profile: effectiveProfile, output: output, outboundDescription: outboundDescription, diagnostics: diagnostics, workspace: workspace)
+                let info = spec.showProfileInfo ? ProfileStartInfo(profile: effectiveProfile, number: snapshot.numbers[profile.id],
+                    organization: snapshot.organization, proxyType: proxyType ?? outboundDescription,
+                    geo: resolvedGeo) : nil
                 controller = session
                 app.delegate = session
-                session.scheduleStart(urls: spec.startURLs, background: spec.background)
-                recordLastIP(profile: profile, proxy: proxy, resolvedIP: resolvedGeo?.exitIP, workspace: workspace)
+                session.scheduleStart(urls: spec.startURLs, background: spec.background, info: info)
+                recordLastIP(profile: profile, proxy: proxy, password: startup.password, resolvedIP: resolvedGeo?.exitIP,
+                             workspace: workspace, info: info)
             }
             app.run()
             exit(0)
+        } catch let error as CredentialStoreError {
+            let reason = error.accessDenied
+                ? L10n.text("无法读取代理密码，请在「修改代理」或「代理管理」中重新填写并保存。")
+                : DisplayText.describe(error)
+            fail(L10n.text("Runner 启动失败：%@", reason))
+        } catch let error as ProxyConnectionError {
+            fail(L10n.text("Runner 启动失败：%@", error.localizedDescription))
         } catch {
             fail(L10n.text("Runner 启动失败：%@", String(describing: error)))
         }
     }
 
-    private static func recordLastIP(profile: Profile, proxy: ProxySettings?, resolvedIP: String?, workspace: SafarierWorkspace) {
+    /// 每个 Runner 仅为当前出口取一次密码。地区查询、WebKit 和上次 IP 使用同一份内存快照。
+    static func startupCredentials(profile: Profile, proxy: ProxySettings?, source: any CredentialStore) throws
+        -> (store: InMemoryCredentialStore, password: String?) {
+        let snapshot = InMemoryCredentialStore()
+        guard let proxy, proxy.username?.isEmpty == false else { return (snapshot, nil) }
+        let key = profile.privateProxy?.credentialKey(for: profile.id) ?? proxy.credentialKey
+        guard let password = try source.password(forKey: key), !password.isEmpty else {
+            throw ProxyConnectionError.missingPassword
+        }
+        try snapshot.setPassword(password, forKey: key)
+        return (snapshot, password)
+    }
+
+    private static func recordLastIP(profile: Profile, proxy: ProxySettings?, password: String?, resolvedIP: String?,
+                                     workspace: SafarierWorkspace, info: ProfileStartInfo?) {
         Task.detached {
             let ip: String
             do {
                 if let resolvedIP {
                     ip = resolvedIP
-                } else if let proxy {
-                    let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
-                    let password = proxy.username == nil ? nil : try KeychainCredentialStore().password(forKey: key)
-                    ip = try await ProxyConnectionTester.check(proxy: proxy, password: password).exitIP
-                } else if profile.outbound == .direct(bypassSystemProxy: false) {
-                    ip = try await ProxyConnectionTester.systemExitIP()
-                } else { return }
-            } catch { return } // 保留上次成功的出口，网络探测失败不阻塞浏览窗口。
+                } else {
+                    // ip-api 的 Pro 密钥只留在编辑表单；Runner 没有密钥时仍沿用原来的出口检测。
+                    let service = info != nil && profile.ipLookupService != .ipAPI ? profile.ipLookupService : nil
+                    let result: ProxyConnectionResult
+                    if let proxy {
+                        if let service {
+                            result = try await ProxyConnectionTester.check(proxy: proxy, password: password, service: service, apiKey: "")
+                        } else {
+                            result = try await ProxyConnectionTester.check(proxy: proxy, password: password)
+                        }
+                    } else if profile.outbound == .direct(bypassSystemProxy: false) {
+                        result = try await ProxyConnectionTester.systemExit(service: service)
+                    } else { throw ProxyConnectionError.connection }
+                    ip = result.exitIP
+                    await info?.finishLookup(ip, countryCode: result.countryCode, locality: result.locality)
+                }
+            } catch {
+                await info?.finishLookup(nil)
+                return // 只在信息页报告失败，保留上次成功的出口。
+            }
             do {
                 try workspace.profiles.recordLastIP(ip, for: profile.id)
                 ProfilesSyncNotification.post(scope: ProfilesSyncNotification.workspaceScope(for: workspace.root))
@@ -218,14 +263,9 @@ enum RunnerMain {
     }
 
     /// 跟随代理：重新启动过的 Runner 直接用带过来的结果；否则经代理探测出口国家（失败时按节点名推断）。
-    private static func resolveFollowProxy(profile: Profile, proxy: ProxySettings?, nodeHint: String?) -> ProxyGeoResult? {
+    private static func resolveFollowProxy(proxy: ProxySettings?, password: String?, nodeHint: String?) -> ProxyGeoResult? {
         let environment = ProcessInfo.processInfo.environment
         if let carried = ProxyGeoResult(relaunchedFrom: environment) { return carried }
-        let password = proxy.flatMap { proxy -> String? in
-            guard proxy.username?.isEmpty == false else { return nil }
-            let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
-            return try? KeychainCredentialStore().password(forKey: key)
-        }
         let resolved = ProxyGeoResolver.resolve(proxy: proxy, password: password, nodeHint: nodeHint)
         if let resolved {
             FileHandle.standardError.write(Data("[geo] 出口 \(resolved.countryCode)：语言 \(resolved.languages)，时区 \(resolved.timeZoneIdentifier)（\(resolved.source)）\n".utf8))

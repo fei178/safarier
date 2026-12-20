@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import SafarierCore
+import SafarierNetwork
 import SafarierWebKit
 @testable import Safarier
 
@@ -41,6 +42,69 @@ final class StartupBrowserTabsTests: XCTestCase {
         session.start(urls: [], background: true)
         XCTAssertEqual(session.openControllers.count, 1)
         XCTAssertTrue(try XCTUnwrap(session.openControllers.first).isBlankStartPage)
+    }
+
+    func testStartInfoOnlyShowsLocationForTheMeasuredExit() throws {
+        let result = ProxyGeoResult(countryCode: "US", languages: ["en"], timeZoneIdentifier: "America/New_York",
+                                   source: .lookup("https://example.org/"), exitIP: "192.0.2.3", locality: "Region / City")
+        let info = ProfileStartInfo(profile: session.profile, number: 1, organization: .init(), proxyType: "SOCKS5", geo: result)
+        let country = try XCTUnwrap(Locale.current.localizedString(forRegionCode: "US"))
+        XCTAssertEqual(info.exit, .address("192.0.2.3", location: "\(country) / Region / City"))
+        info.finishLookup("192.0.2.4")
+        XCTAssertEqual(info.exit, .address("192.0.2.4", location: ""))
+        info.finishLookup(nil)
+        XCTAssertEqual(info.exit, .unavailable)
+        let hint = ProxyGeoResult(countryCode: "US", languages: ["en"], timeZoneIdentifier: "America/New_York", source: .nameHint)
+        XCTAssertEqual(ProfileStartInfo(profile: session.profile, number: 1, organization: .init(), proxyType: "SOCKS5", geo: hint).exit, .checking)
+    }
+
+    func testInfoIsSelectedBeforeWebTabsAndIsNotAPageOrHistoryEntry() throws {
+        let info = ProfileStartInfo(profile: session.profile, number: 0, organization: .init(), proxyType: "SOCKS5", geo: nil)
+        XCTAssertEqual(info.exit, .checking)
+        info.finishLookup(nil)
+        XCTAssertEqual(info.exit, .unavailable)
+        let urls = [URL(string: "about:blank#first")!, URL(string: "about:blank#second")!]
+        session.scheduleStart(urls: urls, background: true, info: info)
+        session.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        let controllers = session.openControllers
+        let first = try XCTUnwrap(controllers.first)
+        XCTAssertTrue(first.isShowingProfileInfo)
+        XCTAssertTrue(first.window.tab.accessoryView is NSImageView)
+        XCTAssertFalse(first.isBlankStartPage)
+        XCTAssertNil(first.webView.url)
+        XCTAssertNil(first.sessionURL)
+        XCTAssertTrue(first.window.tabGroup?.selectedWindow === first.window)
+        XCTAssertEqual(first.window.tabbedWindows, controllers.map(\.window))
+        XCTAssertEqual(controllers.dropFirst().map { decoded($0.webView.url) }, urls.map { decoded($0) })
+        let ordinary = session.openTab(in: first, url: nil, background: true)
+        XCTAssertFalse(ordinary.isShowingProfileInfo)
+        XCTAssertTrue(ordinary.isBlankStartPage)
+        XCTAssertTrue(ordinary.window.tab.accessoryView is NSImageView)
+        first.displayHistory()
+        XCTAssertFalse(first.isShowingProfileInfo)
+        first.hideHistory()
+        XCTAssertTrue(first.isShowingProfileInfo)
+        first.openURL(urls[0])
+        XCTAssertFalse(first.isShowingProfileInfo)
+        XCTAssertNil(first.window.tab.accessoryView)
+        XCTAssertTrue(session.openTabURLs.isEmpty)
+    }
+
+    func testManagerHomeAndShortcutUseTheSameDefaultAndUndoRestoresIt() throws {
+        let profile = session.profile
+        try session.workspace.profiles.insert(profile)
+        let info = ProfileStartInfo(profile: profile, number: 0, organization: .init(), proxyType: "SOCKS5", geo: nil)
+        session.start(urls: [URL(string: "about:blank")!], background: true, info: info)
+        let orders = try XCTUnwrap(ProfilePlatformAccount(platform: "amazon.com").defaultTab?.url)
+        XCTAssertEqual(session.homeURL, orders)
+        XCTAssertEqual(session.latestStartupTabs().map(\.url), [orders])
+        let custom = try XCTUnwrap(URL(string: "https://example.org/custom"))
+        let result = try session.addOrReenableStartupTab(url: custom, position: .home)
+        XCTAssertEqual(session.homeURL, custom)
+        XCTAssertEqual(session.latestStartupTabs().map(\.url), [custom, orders])
+        try session.undoStartupTabChange(result.undoToken)
+        XCTAssertEqual(session.homeURL, orders)
+        XCTAssertEqual(try session.workspace.profiles.record(id: profile.id), profile)
     }
 
     func testScheduleStartWaitsForDidFinishLaunching() throws {

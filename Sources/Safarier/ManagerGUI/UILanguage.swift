@@ -83,7 +83,7 @@ enum UILanguage {
                 guard error == nil else {
                     if let workspace { _ = ManagerGUI.acquireManagerLock(for: workspace) }
                     let alert = NSAlert()
-                    alert.messageText = L10n.text("无法重新启动 Safarier")
+                    alert.messageText = L10n.text("无法重新启动起源浏览器")
                     alert.informativeText = L10n.text("语言设置已保存，下次启动时生效。")
                     alert.addButton(withTitle: L10n.text("好"))
                     alert.runModal()

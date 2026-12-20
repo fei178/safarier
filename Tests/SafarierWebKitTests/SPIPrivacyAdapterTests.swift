@@ -219,7 +219,7 @@ final class SPIPrivacyAdapterTests: XCTestCase {
         let report = apply(adapter(.safariAPIs, preferences: preferences))
         XCTAssertEqual(preferences.behaviors, ["backspace": false, "services": true, "tooltip": true, "telephone": true, "tiles": true])
         guard case .active(let text) = report[.safariAPIs] else { return XCTFail("\(report[.safariAPIs])") }
-        XCTAssertTrue(text.contains("Safari 行为默认值：退格键不后退、服务控件、截断文字悬停提示、电话号码识别、积极保留图块"), text)
+        XCTAssertTrue(text.contains("起源行为默认值：退格键不后退、服务控件、截断文字悬停提示、电话号码识别、积极保留图块"), text)
         XCTAssertFalse(text.contains("本机引擎没有"), text)
     }
 
@@ -490,7 +490,7 @@ final class SPIPrivacyAdapterTests: XCTestCase {
             for item in symbols.safariBehaviorSwitches where WKPreferences.instancesRespond(to: NSSelectorFromString(item.setter)) {
                 XCTAssertEqual(try SPIRuntimeBridge.getBool(item.getter, on: configuration.preferences).get(), item.value, item.label)
             }
-            XCTAssertTrue(report[.safariAPIs].summary.contains("Safari 行为默认值"), report[.safariAPIs].summary)
+            XCTAssertTrue(report[.safariAPIs].summary.contains("起源行为默认值"), report[.safariAPIs].summary)
         }
 
         if hasPeerConnection {

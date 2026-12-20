@@ -9,11 +9,22 @@ public protocol CredentialStore: Sendable {
     func removePassword(forKey key: String) throws
 }
 
+public extension CredentialStore {
+    /// 界面预览不阻塞建窗，切换记录或关闭表单后不再使用读取结果。
+    func previewPassword(forKey key: String) async throws -> String? {
+        let value = try await Task.detached(priority: .userInitiated) {
+            try self.password(forKey: key)
+        }.value
+        try Task.checkCancellation()
+        return value
+    }
+}
+
 protocol InsertIfMissingCredentialStore {
     func insertPasswordIfMissing(_ password: String, forKey key: String) throws
 }
 
-/// 仅用于测试：内存字典，不接触系统 Keychain。
+/// 供 Runner 启动快照和测试使用的进程内字典，不接触系统 Keychain。
 public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
     private var storage: [String: String] = [:]
     private let lock = NSLock()
@@ -41,6 +52,8 @@ public final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable
 
 /// 基于 macOS Keychain 的 generic password 实现。
 public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentialStore {
+    // 登录钥匙串的弹窗策略属于整个进程。用户授权期间，其他实例不得并发读写。
+    private static let access = NSRecursiveLock()
     private let service: String
     private let deviceOnly: Bool
 
@@ -50,6 +63,8 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
     }
 
     public func password(forKey key: String) throws -> String? {
+        Self.access.lock()
+        defer { Self.access.unlock() }
         var query = baseQuery(forKey: key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -69,6 +84,8 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
     }
 
     public func setPassword(_ password: String, forKey key: String) throws {
+        Self.access.lock()
+        defer { Self.access.unlock() }
         let query = baseQuery(forKey: key)
         let data = Data(password.utf8)
 
@@ -95,6 +112,8 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
     }
 
     public func removePassword(forKey key: String) throws {
+        Self.access.lock()
+        defer { Self.access.unlock() }
         let status = SecItemDelete(baseQuery(forKey: key) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw CredentialStoreError.keychain(status)
@@ -103,6 +122,8 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
 
     /// 首次启动时，管理器和 CLI 同时创建身份也只保留第一份。
     func insertPasswordIfMissing(_ password: String, forKey key: String) throws {
+        Self.access.lock()
+        defer { Self.access.unlock() }
         var query = baseQuery(forKey: key)
         query[kSecValueData as String] = Data(password.utf8)
         if deviceOnly {
@@ -129,4 +150,11 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
 
 public enum CredentialStoreError: Error, Equatable {
     case keychain(OSStatus)
+
+    public var accessDenied: Bool {
+        switch self {
+        case .keychain(errSecAuthFailed), .keychain(errSecInteractionNotAllowed), .keychain(errSecUserCanceled): return true
+        default: return false
+        }
+    }
 }

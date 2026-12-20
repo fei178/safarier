@@ -1,5 +1,6 @@
 #import "SafarierObjCSupport.h"
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <objc/message.h>
@@ -9,6 +10,14 @@
 #if !__has_feature(objc_arc)
 #error "SFRRuntime.m 的引用计数写法依赖 ARC（-fobjc-arc）"
 #endif
+
+// 已有凭据在传统登录钥匙串中，LAContext 的非交互设置只适用于数据保护钥匙串。
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+OSStatus SFRDisableLoginKeychainPrompts(void) {
+    return SecKeychainSetUserInteractionAllowed(false);
+}
+#pragma clang diagnostic pop
 
 // 原生引擎桥接层的字节解码；逐字节 volatile 读取，避免优化器折叠为明文常量。
 __attribute__((noinline))
@@ -272,6 +281,46 @@ SFRCallStatus SFRCallWithVoidCompletion(id target, NSString *selectorName, void 
     } @catch (NSException *exception) {
         return SFRException(exception, detail);
     }
+    return SFRCallStatusOK;
+}
+
+SFRCallStatus SFRRequestElementBounds(id target, id request, void (^completion)(SFRCallStatus, CGRect), NSString **detail) {
+    SEL sel = NULL;
+    SFRCallStatus status = SFRPrepareTwo(target, @"_requestTargetedElementInfo:completionHandler:", @encode(void), "@", "@?", &sel, detail);
+    if (status != SFRCallStatusOK) return status;
+    void (^receive)(NSArray *) = ^(NSArray *elements) {
+        CGRect bounds = CGRectNull;
+        SFRCallStatus result = SFRCallStatusOK;
+        @try {
+            id element = elements.firstObject;
+            if (element) {
+                SEL getter = NULL;
+                result = SFRPrepare(element, @"boundsInWebView", @encode(CGRect), NULL, &getter, NULL);
+                if (result == SFRCallStatusOK) {
+                    NSInvocation *call = [NSInvocation invocationWithMethodSignature:[element methodSignatureForSelector:getter]];
+                    call.selector = getter;
+                    [call invokeWithTarget:element];
+                    [call getReturnValue:&bounds];
+                }
+            }
+        } @catch (NSException *exception) { result = SFRException(exception, NULL); }
+        completion(result, bounds);
+    };
+    @try {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(target, sel, request, receive);
+    } @catch (NSException *exception) { return SFRException(exception, detail); }
+    return SFRCallStatusOK;
+}
+
+SFRCallStatus SFRRequestEmptySelection(id target, void (^completion)(BOOL), NSString **detail) {
+    SEL sel = NULL;
+    SFRCallStatus status = SFRPrepare(target, @"selectedRangeWithCompletionHandler:", @encode(void), "@?", &sel, detail);
+    if (status != SFRCallStatusOK) return status;
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, sel, ^(NSRange range) {
+            completion(range.location == 0 && range.length == 0);
+        });
+    } @catch (NSException *exception) { return SFRException(exception, detail); }
     return SFRCallStatusOK;
 }
 

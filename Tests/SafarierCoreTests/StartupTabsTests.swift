@@ -18,6 +18,61 @@ final class StartupTabsTests: XCTestCase {
         XCTAssertNil(profile.startURL, "起始页兼容入口也不能重新打开已移除的网址")
     }
 
+    func testUnassignedManagerDefaultDoesNotCreateAccountsOrChangeCLIOrReviveClearedTabs() throws {
+        let legacy = profileJSON(tabs: "[]", legacyURL: nil)
+        var profile = try JSONDecoder().decode(Profile.self, from: legacy)
+        let orders = try XCTUnwrap(ProfilePlatformAccount(platform: "amazon.com").defaultTab?.url)
+        XCTAssertEqual(profile.managerStartupTabs, [StartupTab(id: id, url: orders)])
+        XCTAssertTrue(profile.accounts.isEmpty)
+        XCTAssertNil(profile.startURL)
+        let workspace = SafarierWorkspace(root: FileManager.default.temporaryDirectory)
+        XCTAssertNil(workspace.runnerSpec(for: profile, probe: true).startURL)
+        XCTAssertEqual(profile, try JSONDecoder().decode(Profile.self, from: legacy))
+        let copy = profile.duplicated(name: "Copy")
+        XCTAssertEqual(copy.managerStartupTabs, [StartupTab(id: copy.id, url: orders)])
+        profile.managerStartupTabs[0].isEnabled = false
+        XCTAssertTrue(profile.startupURLs.isEmpty)
+        XCTAssertFalse(try XCTUnwrap(profile.managerStartupTabs.first).isEnabled)
+        profile.managerStartupTabs.removeAll()
+        let cleared = try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(profile))
+        XCTAssertTrue(cleared.managerStartupTabs.isEmpty)
+        XCTAssertTrue(cleared.duplicated(name: "Copy").managerStartupTabs.isEmpty)
+        profile = Profile(name: "Other", mode: .persistent, accounts: [.init(platform: "example.org")])
+        XCTAssertTrue(profile.managerStartupTabs.isEmpty)
+        profile.startURL = URL(string: "https://example.org/custom")
+        XCTAssertEqual(profile.managerStartupTabs, profile.startupTabs)
+    }
+
+    func testLegacyAmazonDefaultIsStableAndRespectsPausedCustomOrRemovedTabs() throws {
+        let accountID = UUID()
+        let legacy = Data("""
+        {"id":"\(id)","name":"Sample","mode":"persistent","createdAt":0,"startupTabs":[],
+         "accounts":[{"id":"\(accountID)","platform":"amazon.com","username":"sample"}]}
+        """.utf8)
+        var profile = try JSONDecoder().decode(Profile.self, from: legacy)
+        let orders = try XCTUnwrap(URL(string: "https://www.amazon.com/gp/css/order-history?ref_=nav_orders_first"))
+        XCTAssertEqual(profile.startupTabs, [StartupTab(id: accountID, url: orders)])
+        XCTAssertEqual(try JSONDecoder().decode(Profile.self, from: legacy), profile)
+        profile.accounts.append(.init(platform: "www.amazon.com"))
+        XCTAssertEqual(profile.startupURLs, [orders])
+        let workspace = SafarierWorkspace(root: FileManager.default.temporaryDirectory)
+        let spec = workspace.runnerSpec(for: profile)
+        XCTAssertTrue(spec.showProfileInfo)
+        XCTAssertEqual(try RunnerLaunchSpec.parse(spec.arguments()), spec)
+        XCTAssertFalse(workspace.runnerSpec(for: profile, url: orders).showProfileInfo)
+        XCTAssertFalse(workspace.runnerSpec(for: profile, probe: true).showProfileInfo)
+        profile.startupTabs[0].isEnabled = false
+        XCTAssertTrue(profile.startupURLs.isEmpty)
+        XCTAssertEqual(try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(profile)), profile)
+        let custom = StartupTab(url: URL(string: "https://example.org/custom")!)
+        profile.startupTabs = [custom]
+        XCTAssertEqual(profile.startupURLs, [custom.url])
+        profile.startupTabs.removeAll()
+        XCTAssertTrue(try JSONDecoder().decode(Profile.self, from: JSONEncoder().encode(profile)).startupTabs.isEmpty)
+        XCTAssertTrue(profile.duplicated(name: "Copy").startupTabs.isEmpty)
+        XCTAssertNil(ProfilePlatformAccount(platform: "amazon.com.example.org").defaultTab)
+    }
+
     func testPausedStartupTabsArePreservedButNeverAutoOpened() throws {
         let tabs = """
         [{"id":"AAAAAAAA-2222-3333-4444-555555555555","url":"https://example.com/paused","isEnabled":false}]

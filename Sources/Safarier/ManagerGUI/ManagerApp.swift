@@ -80,7 +80,7 @@ struct ManagerApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("Safarier", id: Self.mainWindowID) {
+        Window(L10n.applicationName, id: Self.mainWindowID) {
             SafarierAppView(model: model)
                 .frame(minWidth: 860, minHeight: 540)
                 .background(ManagerWindowTracker { window in
@@ -96,7 +96,7 @@ struct ManagerApp: App {
             CommandGroup(replacing: .appInfo) {}
             CommandGroup(replacing: .help) {}
             CommandGroup(replacing: .newItem) {
-                Button("新建环境…") { model.selection = .newProfile }
+                Button("新建环境…") { model.startNewProfile() }
                     .keyboardShortcut("n")
                 Button("添加订阅…") { model.sheet = .newSubscription }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -175,6 +175,7 @@ final class ManagerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         // 终端里直接运行裸二进制（没有 Info.plist）时，默认不进 Dock，窗口也不会到前台。
         NSApp.setActivationPolicy(.regular)
+        if let icon = NSImage(named: "AppIcon") { NSApp.applicationIconImage = icon }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

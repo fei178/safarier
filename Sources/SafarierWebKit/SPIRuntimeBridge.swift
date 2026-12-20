@@ -125,6 +125,26 @@ enum SPIRuntimeBridge {
         }
     }
 
+    @MainActor
+    static func elementBounds(on target: NSObject, request: NSObject) async throws -> CGRect {
+        try await withCheckedThrowingContinuation { continuation in
+            var detail: NSString?
+            let status = SFRRequestElementBounds(target, request, { status, bounds in
+                continuation.resume(with: result(status, nil) { bounds })
+            }, &detail)
+            if case .failure(let error) = result(status, detail, { () }) { continuation.resume(throwing: error) }
+        }
+    }
+
+    @MainActor
+    static func hasEmptySelection(on target: NSObject) async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            var detail: NSString?
+            let status = SFRRequestEmptySelection(target, { continuation.resume(returning: $0) }, &detail)
+            if case .failure(let error) = result(status, detail, { () }) { continuation.resume(throwing: error) }
+        }
+    }
+
     static func newInstance(className: String) -> Result<NSObject, SPICallFailure> {
         var instance: AnyObject?
         var detail: NSString?

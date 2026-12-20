@@ -62,15 +62,15 @@ public final class DataStoreManager {
             case .success(let native):
                 store = native
                 let switches = symbols.configurationSwitches.map(\.label).joined(separator: L10n.text("、"))
-                notes.append(L10n.text("Safari 无痕同款内存数据存储（%@已打开，回读一致），窗口关闭即销毁", switches))
+                notes.append(L10n.text("起源无痕内存数据存储（%@已打开，回读一致），窗口关闭即销毁", switches))
             case .failure(let failure):
                 store = WKWebsiteDataStore.nonPersistent()
                 degraded = !failure.isUnsupported
                 if failure.isUnsupported {
-                    notes.append(L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；Safari 无痕数据存储配置不可用，已退回公开 API（%@）",
+                    notes.append(L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；起源无痕数据存储配置不可用，已退回公开 API（%@）",
                                            String(describing: failure)))
                 } else {
-                    notes.append(L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；Safari 无痕数据存储配置没有生效，已退回公开 API（%@）",
+                    notes.append(L10n.text("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；起源无痕数据存储配置没有生效，已退回公开 API（%@）",
                                            String(describing: failure)))
                 }
             }

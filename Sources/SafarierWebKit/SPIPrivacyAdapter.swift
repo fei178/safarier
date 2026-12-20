@@ -507,7 +507,7 @@ public struct SPIPrivacyAdapter: PrivacyProtectionAdapter {
         let disclosureSummary = hideApplePayCardStatus
             ? L10n.text("，关闭 Apple Pay 银行卡状态披露")
             : L10n.text("，Apple Pay 银行卡状态披露保留系统默认")
-        var behaviorSummary = aligned.isEmpty ? "" : L10n.text("，Safari 行为默认值：%@", aligned.joined(separator: L10n.text("、")))
+        var behaviorSummary = aligned.isEmpty ? "" : L10n.text("，起源行为默认值：%@", aligned.joined(separator: L10n.text("、")))
         if !skipped.isEmpty { behaviorSummary += L10n.text("（本机引擎没有：%@，保持默认）", skipped.joined(separator: L10n.text("、"))) }
         let text = L10n.text("WKPreferences 打开 %@，关闭用户安装字体%@%@（回读一致）；preference readback only: Apple Pay payment authorization, window.safari, Web Push delivery and platform authenticator availability are not verified.",
                              enabled, disclosureSummary, behaviorSummary)
@@ -554,7 +554,7 @@ public struct SPIPrivacyAdapter: PrivacyProtectionAdapter {
                 return fallback(feature, failure)
             }
         }
-        let text = L10n.text("featureSwitch %@ 已打开（回读一致）；真 Safari 在 macOS 15 上没有 navigator.gpu",
+        let text = L10n.text("featureSwitch %@ 已打开（回读一致）；macOS 15 上此功能默认关闭",
                              enabled.joined(separator: L10n.text("、")))
         diagnostics.record(L10n.text("%@：%@", feature, text))
         return .active(text)

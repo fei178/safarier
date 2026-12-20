@@ -26,6 +26,10 @@ final class BulkProfileCreation: ObservableObject {
     }
 
     @Published var method = BulkProfileCreationView.Method.quick
+    @Published var fillExisting = false {
+        didSet { if oldValue != fillExisting { clearPreview() } }
+    }
+    var isFilling: Bool { method == .table && fillExisting }
     @Published private(set) var importRows: [ProfileImportRow] = []
     @Published private(set) var reading = false
     private var importGeneration = UUID()
@@ -41,12 +45,17 @@ final class BulkProfileCreation: ObservableObject {
     private var password: String?
     private var pendingOptions = ProfileOrganization()
 
-    func reset() {
-        guard !running else { return }
+    private func clearPreview() {
         importGeneration = UUID()
         importRows = []
-        pendingRows = []
         reading = false
+        error = nil
+    }
+
+    func reset() {
+        guard !running else { return }
+        clearPreview()
+        pendingRows = []
         numbering = BulkProfileNumbering()
         editor.values = ProfileEditorValues(original: nil)
         total = 0
@@ -54,7 +63,6 @@ final class BulkProfileCreation: ObservableObject {
         failures = []
         password = nil
         pendingOptions = .init()
-        error = nil
     }
 
     func create(using model: ManagerModel) async {
@@ -82,7 +90,11 @@ final class BulkProfileCreation: ObservableObject {
             if template.privateProxy?.username != nil, password?.isEmpty != false {
                 throw ProxyManagementError.missingPassword
             }
-            let profiles = numbers.map { template.duplicated(name: numbering.name($0)) }
+            let profiles = numbers.map { number in
+                var profile = template.duplicated(name: numbering.name(number))
+                profile.deviceModel = MacDeviceModel.randomPreset().id
+                return profile
+            }
             pendingOptions = values.selectedNewOptions
             total = profiles.count
             await insert(profiles, using: model)
@@ -111,12 +123,11 @@ final class BulkProfileCreation: ObservableObject {
 
     enum TableSource { case workbook(URL), text(String) }
 
-    func read(_ source: TableSource, proxies: [ProxySettings]) async {
+    func read(_ source: TableSource, proxies: [ProxySettings], profiles: [Profile] = [], groups: [ProfileGroup] = []) async {
         guard !running, total == 0 else { return }
-        let generation = UUID()
-        importGeneration = generation
-        importRows = []
-        error = nil
+        clearPreview()
+        let generation = importGeneration
+        let existing = fillExisting ? profiles : nil
         reading = true
         let result = await Task.detached {
             Result { () throws -> [ProfileImportRow] in
@@ -125,7 +136,7 @@ final class BulkProfileCreation: ObservableObject {
                 case .workbook(let url): lines = try ProfileImportWorkbook.read(url)
                 case .text(let text): lines = try ProfileImportWorkbook.pasted(text)
                 }
-                return try ProfileImportTable.prepare(lines, proxies: proxies)
+                return try ProfileImportTable.prepare(lines, proxies: proxies, existing: existing, groups: groups)
             }
         }.value
         guard generation == importGeneration else { return }
@@ -157,13 +168,20 @@ final class BulkProfileCreation: ObservableObject {
             guard var profile = row.profile else { continue }
             let key = row.group.lowercased()
             do {
-                let existing = groups[key]
-                let newGroup = row.group.isEmpty || existing != nil ? nil : ProfileGroup(name: row.group)
-                profile.groupID = (existing ?? newGroup)?.id
-                profile.setOutbound(try await model.validatedProfileOutbound(profile.outbound))
-                try model.persistProfile(profile, isNew: true, privateProxyPassword: row.proxyPassword,
-                                         creating: ProfileOrganization(groups: newGroup.map { [$0] } ?? []))
-                if let newGroup { groups[key] = newGroup }
+                if let original = row.original {
+                    guard !model.hasPendingEdits(original.id) else { throw ProfileEditorError.changedExternally }
+                    try model.persistProfile(profile, isNew: false, privateProxyPassword: nil,
+                                             expectedProfile: original, accountSecrets: row.accountSecrets)
+                } else {
+                    let existing = groups[key]
+                    let newGroup = row.group.isEmpty || existing != nil ? nil : ProfileGroup(name: row.group)
+                    profile.groupID = (existing ?? newGroup)?.id
+                    profile.setOutbound(try await model.validatedProfileOutbound(profile.outbound))
+                    try model.persistProfile(profile, isNew: true, privateProxyPassword: row.proxyPassword,
+                                             creating: ProfileOrganization(groups: newGroup.map { [$0] } ?? []),
+                                             accountSecrets: row.accountSecrets)
+                    if let newGroup { groups[key] = newGroup }
+                }
                 created += 1
             } catch {
                 pendingRows.append(row)

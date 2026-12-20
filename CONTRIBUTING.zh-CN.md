@@ -98,7 +98,7 @@ swift test
 ### 无头探针
 
 ```sh
-swift run Safarier profile list                 # 或 /Applications/Safarier.app/Contents/MacOS/Safarier
+swift run Safarier profile list                 # 或 /Applications/起源浏览器.app/Contents/MacOS/Safarier
 swift run Safarier probe <PROFILE_ID> [--url https://example.com] [--spi afp,tz,safari,fontlist]
 ```
 
@@ -118,13 +118,15 @@ swift run Safarier probe <PROFILE_ID> [--url https://example.com] [--spi afp,tz,
 
 ### 打包应用
 
+日常打包直接覆盖 `dist/起源浏览器.app`，不创建按构建号命名的子目录，也不清空 `dist` 中的其他文件。
+
 ```sh
 scripts/build-singbox.sh                        # 交叉编译 darwin/arm64 + amd64 的 sing-box（需要 Go）
 scripts/build-mieru.sh                          # 下载并校验官方 Mieru 两个 macOS 架构
-SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/Safarier.app
+SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/起源浏览器.app
 ```
 
-`SAFARIER_ARCH` 可选 `universal`（默认）、`arm64` 或 `x86_64`。`SAFARIER_VERSION` 覆盖版本号，`SAFARIER_ICON_STYLE` 选图标（`meridian`、`prism`、`titanium`、`shield`）。应用是 ad-hoc 签名，可以用 `codesign --verify --deep --strict dist/Safarier.app` 和 `lipo -archs` 检查。
+`SAFARIER_ARCH` 可选 `universal`（默认）、`arm64` 或 `x86_64`。`SAFARIER_VERSION` 覆盖版本号。星球图标来自 [Microsoft Fluent Emoji](https://github.com/microsoft/fluentui-emoji/tree/main/assets/Ringed%20planet/Color)（MIT），构建时从本地 SVG 生成。应用是 ad-hoc 签名，可以用 `codesign --verify --deep --strict dist/起源浏览器.app` 和 `lipo -archs` 检查。
 
 ## 4. 提交 Issue 与 PR 指南
 

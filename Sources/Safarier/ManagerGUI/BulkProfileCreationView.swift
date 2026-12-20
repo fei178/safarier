@@ -42,7 +42,7 @@ struct BulkProfileCreationView: View {
                 }
                 Spacer()
                 if batch.total > 0 {
-                    Button("继续创建") { batch.reset() }.disabled(batch.running)
+                    Button(batch.isFilling ? L10n.text("继续补全") : L10n.text("继续创建")) { batch.reset() }.disabled(batch.running)
                     if !batch.failures.isEmpty {
                         Button("重试失败项") { Task { await batch.retry(using: model) } }.disabled(batch.running)
                     }
@@ -56,10 +56,11 @@ struct BulkProfileCreationView: View {
                         model.showProfileList()
                     }.disabled(batch.running)
                     if method == .table {
-                        Button(L10n.text("创建有效行（%lld）", batch.importRows.filter { $0.profile != nil }.count)) {
+                        let count = batch.importRows.filter { $0.profile != nil }.count
+                        Button(batch.fillExisting ? L10n.text("补全已有环境（%lld）", count) : L10n.text("创建有效行（%lld）", count)) {
                             Task { await batch.importTable(using: model) }
                         }.buttonStyle(.borderedProminent)
-                            .disabled(batch.reading || batch.running || !batch.importRows.contains { $0.profile != nil })
+                            .disabled(batch.reading || batch.running || count == 0)
                     } else {
                         Button("创建") { Task { await batch.create(using: model) } }
                             .buttonStyle(.borderedProminent).disabled(batch.running)
@@ -105,14 +106,16 @@ struct BulkProfileCreationView: View {
     private var results: some View {
         ProfileFormSection {
             ProgressView(value: Double(batch.created + batch.failures.count), total: Double(batch.total))
-            Text(L10n.text("已创建 %lld / %lld 个环境", batch.created, batch.total)).monospacedDigit()
+            Text(batch.isFilling ? L10n.text("已补全 %lld / %lld 个环境", batch.created, batch.total)
+                 : L10n.text("已创建 %lld / %lld 个环境", batch.created, batch.total)).monospacedDigit()
             if !batch.failures.isEmpty {
-                Text(L10n.text("%lld 个创建失败", batch.failures.count)).foregroundStyle(.red)
+                Text(batch.isFilling ? L10n.text("%lld 个补全失败", batch.failures.count)
+                     : L10n.text("%lld 个创建失败", batch.failures.count)).foregroundStyle(.red)
                 ForEach(batch.failures) { failure in
                     LabeledContent(failure.profile.name, value: failure.message)
                 }
             }
-        } header: { Text("创建结果") } footer: { EmptyView() }
+        } header: { Text(batch.isFilling ? L10n.text("补全结果") : L10n.text("创建结果")) } footer: { EmptyView() }
     }
 
 }

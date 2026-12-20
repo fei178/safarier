@@ -35,8 +35,25 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
     public var followProxyLanguages: Bool
     /// 时区跟随代理：Runner 启动时按出口 IP 的国家自动匹配时区（此时 `timeZoneIdentifier` 不用）。
     public var followProxyTimeZone: Bool
-    /// 启动页签按数组顺序打开，暂停项仍保存在配置中。
-    public var startupTabs: [StartupTab]
+    /// nil 跟随平台默认页，显式清空和暂停都不能再回退到默认页。旧记录不需要批量写回。
+    private var configuredTabs: [StartupTab]?
+    public static func defaultTabs(for accounts: [ProfilePlatformAccount], unassignedID: UUID? = nil) -> [StartupTab] {
+        if accounts.isEmpty, let unassignedID {
+            return [StartupTab(id: unassignedID, url: ProfilePlatformAccount.amazonOrders)]
+        }
+        return accounts.lazy.compactMap(\.defaultTab).first.map { [$0] } ?? []
+    }
+
+    /// 只有从管理器打开的未指定平台环境补订单页，不改变 CLI、探针或旧记录的起始网址。
+    public var managerStartupTabs: [StartupTab] {
+        get { configuredTabs ?? Self.defaultTabs(for: accounts, unassignedID: id) }
+        set { configuredTabs = newValue == Self.defaultTabs(for: accounts, unassignedID: id) ? nil : newValue }
+    }
+
+    public var startupTabs: [StartupTab] {
+        get { configuredTabs ?? Self.defaultTabs(for: accounts) }
+        set { configuredTabs = !accounts.isEmpty && newValue == Self.defaultTabs(for: accounts) ? nil : newValue }
+    }
     public var startupURLs: [URL] { startupTabs.filter(\.isEnabled).map(\.url) }
 
     /// 兼容单网址调用方；赋值表示用一个启用项替换整个列表，nil 清空列表。
@@ -172,7 +189,6 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         self.timeZoneIdentifier = timeZoneIdentifier
         self.followProxyLanguages = followProxyLanguages
         self.followProxyTimeZone = followProxyTimeZone
-        self.startupTabs = startupTabs ?? startURL.map { [StartupTab(id: id, url: $0)] } ?? []
         self.notes = notes
         self.spi = spi ?? SPIFeatures.defaultFeatures(hasProxy: hasProxy)
         self.hideApplePayCardStatus = hideApplePayCardStatus
@@ -181,6 +197,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         self.deviceModel = deviceModel
         self.customOutboundJSON = customOutboundJSON
         self.bypassSystemProxy = bypassSystemProxy
+        if let tabs = startupTabs ?? startURL.map({ [StartupTab(id: id, url: $0)] }) { self.startupTabs = tabs }
     }
 
     /// 旧版 JSON 只有 id/name/mode/createdAt（及可选 proxyID），新增字段（含 spi）缺失时使用默认值。
@@ -188,7 +205,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         case id, name, mode, privateProxy, proxyID, createdAt, languages, timeZoneIdentifier, startURL, notes, spi
         case subscriptionID, nodeName, deviceModel, followProxyLanguages, followProxyTimeZone
         case customOutboundJSON, bypassSystemProxy, hideApplePayCardStatus, startupTabs
-        case ipLookupService, groupID, tagIDs, accounts
+        case ipLookupService, groupID, tagIDs, accounts, skipPlatformTab
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,12 +223,14 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         languages = try container.decodeIfPresent([String].self, forKey: .languages) ?? []
         timeZoneIdentifier = try container.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
         if container.contains(.startupTabs), (try? container.decodeNil(forKey: .startupTabs)) != true {
-            startupTabs = try container.decode([StartupTab].self, forKey: .startupTabs)
+            let tabs = try container.decode([StartupTab].self, forKey: .startupTabs)
+            let skipDefault = try container.decodeIfPresent(Bool.self, forKey: .skipPlatformTab) ?? false
+            configuredTabs = tabs.isEmpty && !skipDefault ? nil : tabs
         } else {
             // 旧记录（或显式 null）使用环境 ID，重复读取不会生成不同的草稿身份。
             let tabID = id
-            startupTabs = try container.decodeIfPresent(URL.self, forKey: .startURL)
-                .map { [StartupTab(id: tabID, url: $0)] } ?? []
+            configuredTabs = try container.decodeIfPresent(URL.self, forKey: .startURL)
+                .map { [StartupTab(id: tabID, url: $0)] }
         }
         notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
         spi = try container.decodeIfPresent(SPIFeatures.self, forKey: .spi) ?? []
@@ -241,9 +260,10 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
         try container.encodeIfPresent(timeZoneIdentifier, forKey: .timeZoneIdentifier)
         try container.encode(followProxyLanguages, forKey: .followProxyLanguages)
         try container.encode(followProxyTimeZone, forKey: .followProxyTimeZone)
-        try container.encode(startupTabs, forKey: .startupTabs)
+        try container.encode(configuredTabs ?? [], forKey: .startupTabs)
+        if configuredTabs?.isEmpty == true { try container.encode(true, forKey: .skipPlatformTab) }
         // 旧版只能识别一个网址；全部暂停时不输出旧字段，防止回退后误打开。
-        try container.encodeIfPresent(startURL, forKey: .startURL)
+        try container.encodeIfPresent(configuredTabs?.first(where: \.isEnabled)?.url, forKey: .startURL)
         try container.encode(notes, forKey: .notes)
         try container.encode(spi, forKey: .spi)
         try container.encode(hideApplePayCardStatus, forKey: .hideApplePayCardStatus)
@@ -282,7 +302,7 @@ public struct Profile: Codable, Equatable, Identifiable, Sendable {
             subscriptionID: subscriptionID, nodeName: nodeName, deviceModel: deviceModel,
             customOutboundJSON: customOutboundJSON, bypassSystemProxy: bypassSystemProxy,
             hideApplePayCardStatus: hideApplePayCardStatus,
-            startupTabs: startupTabs.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) },
+            startupTabs: configuredTabs?.map { StartupTab(url: $0.url, isEnabled: $0.isEnabled) },
             ipLookupService: ipLookupService, groupID: groupID, tagIDs: tagIDs, accounts: accounts
         )
     }

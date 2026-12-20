@@ -56,7 +56,7 @@ struct ProfileExportDialog: View {
     private func chooseFile() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [UTType(filenameExtension: format.rawValue) ?? .data]
-        panel.nameFieldStringValue = "Safarier.\(format.rawValue)"
+        panel.nameFieldStringValue = "\(L10n.applicationName).\(format.rawValue)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let fields = ProfileExportField.allCases.filter { selected.contains($0) }
         let format = format

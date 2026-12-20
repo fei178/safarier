@@ -70,15 +70,16 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
 
     /// 在同一把文件锁内按 ID 读取最新记录、执行局部修改、校验并保存；修改或校验失败不写回。
     @discardableResult
-    public func mutate<T>(id: UUID, _ body: (inout Record) throws -> T) throws -> T {
-        try mutate { records in
-            guard let index = records.firstIndex(where: { $0.id == id }) else {
+    public func mutate<T>(id: UUID, accountSecrets: [UUID: String] = [:], credentials: any CredentialStore = KeychainCredentialStore(),
+                          _ body: (inout Record) throws -> T) throws -> T {
+        try mutateDocument(secrets: accountSecrets, credentials: credentials) { document in
+            guard let index = document.records.firstIndex(where: { $0.id == id }) else {
                 throw RepositoryError.notFound(id)
             }
-            var record = records[index]
+            var record = document.records[index]
             let result = try body(&record)
             try record.validate()
-            records[index] = record
+            document.records[index] = record
             return result
         }
     }
@@ -100,6 +101,29 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
 
     func mutateDocument<T>(secrets: [UUID: String] = [:], credentials: any CredentialStore = KeychainCredentialStore(),
                            _ body: (inout JSONDocumentStore<Record>.Document) throws -> T) throws -> T {
+        try withLockedDocument { original in
+            var document = original
+            // 旧环境先按原始创建次序补号，即使本次操作是删除也保留已分配的最高号。
+            if Record.self == Profile.self, document.profileNumbers == nil, let legacy = document.records as? [Profile] {
+                document.profileNumbers = try ProfileNumbers(existing: legacy)
+            }
+            let result = try body(&document)
+            if Record.self == Profile.self, let profiles = document.records as? [Profile] {
+                try (document.organization ?? .init()).validate(profiles: profiles)
+                try document.profileNumbers?.assign(to: profiles)
+                if let lastIPs = document.lastIPs {
+                    let ids = Set(profiles.map { $0.id.uuidString })
+                    document.lastIPs = lastIPs.filter { ids.contains($0.key) }
+                }
+            }
+            try commitAccounts(from: original.records, to: document.records, secrets: secrets, credentials: credentials) {
+                try store.save(document.records, profileNumbers: document.profileNumbers, organization: document.organization, lastIPs: document.lastIPs)
+            }
+            return result
+        }
+    }
+
+    func withLockedDocument<T>(_ body: (JSONDocumentStore<Record>.Document) throws -> T) throws -> T {
         try locked {
             let url = store.fileURL.appendingPathExtension("lock")
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -111,26 +135,7 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
             }
             defer { flock(fd, LOCK_UN) }
-            var document = try store.loadDocument()
-            // 旧环境先按原始创建次序补号，即使本次操作是删除也保留已分配的最高号。
-            if Record.self == Profile.self, document.profileNumbers == nil, let legacy = document.records as? [Profile] {
-                document.profileNumbers = try ProfileNumbers(existing: legacy)
-            }
-            let previousRefs = Self.accountReferences(in: document.records)
-            let result = try body(&document)
-            if Record.self == Profile.self, let profiles = document.records as? [Profile] {
-                try (document.organization ?? .init()).validate(profiles: profiles)
-                try document.profileNumbers?.assign(to: profiles)
-                if let lastIPs = document.lastIPs {
-                    let ids = Set(profiles.map { $0.id.uuidString })
-                    document.lastIPs = lastIPs.filter { ids.contains($0.key) }
-                }
-            }
-            let nextRefs = Self.accountReferences(in: document.records)
-            try commitAccounts(previous: previousRefs, next: nextRefs, secrets: secrets, credentials: credentials) {
-                try store.save(document.records, profileNumbers: document.profileNumbers, organization: document.organization, lastIPs: document.lastIPs)
-            }
-            return result
+            return try body(store.loadDocument())
         }
     }
 
@@ -140,21 +145,36 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
     }
 
     // 在 profiles.json 文件锁内写新凭据、回收最后一个引用，并在元数据提交失败时回滚。
-    private func commitAccounts(previous: Set<UUID>, next: Set<UUID>, secrets: [UUID: String],
+    private func commitAccounts(from original: [Record], to updated: [Record], secrets: [UUID: String],
                                 credentials: any CredentialStore, write: () throws -> Void) throws {
+        let previous = Self.accountReferences(in: original)
+        let next = Self.accountReferences(in: updated)
+        // 旧签名的钥匙串项可能拒绝读取。仅在同一账号的同一字段已另存新值时保留旧项；清除或删除仍须成功。
+        func replacedSecret(_ ref: UUID) -> Bool {
+            guard let before = original as? [Profile], let after = updated as? [Profile] else { return false }
+            return before.contains { profile in
+                guard let old = profile.accounts.first(where: { $0.passwordReference == ref || $0.twoFactorReference == ref }),
+                      let account = after.first(where: { $0.id == profile.id })?.accounts.first(where: { $0.id == old.id }) else { return false }
+                if old.passwordReference == ref, account.password?.isEmpty == false { return true }
+                guard let replacement = old.passwordReference == ref ? account.passwordReference : account.twoFactorReference else { return false }
+                return secrets[replacement] != nil && !previous.contains(replacement)
+            }
+        }
         var added: [String] = []
         var removed: [String: String] = [:]
-        let prefix = "profile-account."
         do {
             for ref in next.subtracting(previous) {
                 guard let secret = secrets[ref], !secret.isEmpty else { throw ProfileAccountError.missingSecret }
-                let key = prefix + ref.uuidString
+                let key = ProfilePlatformAccount.credentialKey(for: ref)
                 try credentials.setPassword(secret, forKey: key)
                 added.append(key)
             }
             for ref in previous.subtracting(next) {
-                let key = prefix + ref.uuidString
-                if let old = try credentials.password(forKey: key) {
+                let key = ProfilePlatformAccount.credentialKey(for: ref)
+                let old: String?
+                do { old = try credentials.password(forKey: key) }
+                catch let error as CredentialStoreError where error.accessDenied && replacedSecret(ref) { continue }
+                if let old {
                     try credentials.removePassword(forKey: key)
                     removed[key] = old
                 }

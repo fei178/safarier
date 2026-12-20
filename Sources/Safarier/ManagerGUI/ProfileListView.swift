@@ -21,6 +21,7 @@ struct ProfileListView: View {
     @State private var exportTarget: ProfileExportTarget?
     @State private var showTagManager = false
     @State private var proxyEdit: Profile?
+    @State private var accountEdit: Profile?
     @State private var hoveredRow: UUID?
     @State private var firstVisibleID: UUID?
     @FocusState private var searchFocused: Bool
@@ -145,6 +146,7 @@ struct ProfileListView: View {
         .sheet(item: $proxyEdit) { profile in
             ProfileProxyQuickEditor(model: model, profile: profile)
         }
+        .sheet(item: $accountEdit) { ProfileAccountQuickEditor(model: model, profile: $0) }
         .onChange(of: ids, initial: true) { _, current in
             let remaining = model.profileList.checked.intersection(current)
             if remaining != model.profileList.checked { model.profileList.checked = remaining }
@@ -306,7 +308,7 @@ struct ProfileListView: View {
             ContentUnavailableView {
                 Label("还没有环境", systemImage: "rectangle.stack")
             } actions: {
-                Button("新建环境…") { model.selection = .newProfile }.buttonStyle(.borderedProminent)
+                Button("新建环境…") { model.startNewProfile() }.buttonStyle(.borderedProminent)
             }
         } else {
             ContentUnavailableView {
@@ -454,6 +456,10 @@ struct ProfileListView: View {
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("修改标签").accessibilityValue(row.text(for: .tags))
                 .help(row.tags.isEmpty ? L10n.text("添加标签") : row.text(for: .tags))
+        case .platform:
+            ProfileAccountCell(model: model, profile: row.profile,
+                               select: { select(row.id, among: ids, checkbox: false) },
+                               edit: { beginAccountEdit(row) })
         case .notes:
             HStack(spacing: 5) {
                 Text(row.profile.notes.isEmpty ? "—" : row.profile.notes)
@@ -511,6 +517,13 @@ struct ProfileListView: View {
         else { proxyEdit = row.profile }
     }
 
+    private func beginAccountEdit(_ row: ProfileListRow) {
+        if model.hasPendingEdits(row.id) {
+            model.openProfileEditor(row.id)
+            model.profileEditorFocus = .accounts
+        } else { accountEdit = row.profile }
+    }
+
     private func copyID(_ id: UUID) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(id.uuidString, forType: .string)
@@ -523,6 +536,7 @@ struct ProfileListView: View {
         Button("修改名称") { beginQuickEdit(.name, row: row) }
         Button("修改备注") { beginQuickEdit(.notes, row: row) }
         Button("修改代理") { beginProxyEdit(row) }
+        Button("修改账号") { beginAccountEdit(row) }
         Button("移动分组") { membership = MembershipTarget(profiles: [profile], editsGroup: true) }
         Button("修改标签") { membership = MembershipTarget(profiles: [profile], editsGroup: false) }
         Button("导出") { exportTarget = ProfileExportTarget(rows: [row]) }

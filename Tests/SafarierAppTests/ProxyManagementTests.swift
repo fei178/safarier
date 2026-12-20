@@ -22,6 +22,121 @@ final class ProxyManagementTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    func testRunnerUsesOneCredentialSnapshotForPrivateAndSharedProxy() throws {
+        let shared = ProxySettings(name: "Shared", kind: .socks5, host: "192.0.2.9", port: 1080, username: "sample")
+        let profile = Profile(name: "Private", mode: .ephemeral, privateProxy: shared.privateProxy)
+        let other = Profile(name: "Shared", mode: .ephemeral, proxyID: shared.id)
+        let privateKey = ProfileProxy.credentialKey(for: profile.id)
+        try credentials.setPassword("private-fixture", forKey: privateKey)
+        try credentials.setPassword("shared-fixture", forKey: shared.credentialKey)
+        for (environment, proxy, key) in [(profile, shared.privateProxy.settings(for: profile.id), privateKey),
+                                          (other, shared, shared.credentialKey)] {
+            let startup = try RunnerMain.startupCredentials(profile: environment, proxy: proxy, source: credentials)
+            XCTAssertEqual(startup.password, try credentials.password(forKey: key))
+            try credentials.removePassword(forKey: key)
+            let output = try WebViewConfigurationFactory(credentials: startup.store).make(profile: environment, proxy: proxy)
+            XCTAssertEqual(output.configuration.websiteDataStore.proxyConfigurations.count, 1)
+            XCTAssertThrowsError(try RunnerMain.startupCredentials(profile: environment, proxy: proxy, source: credentials)) {
+                guard case ProxyConnectionError.missingPassword = $0 else { return XCTFail("Expected missing password") }
+            }
+        }
+    }
+
+    func testDeniedKeychainAccessIsNotAnEmptyPasswordOrAnAnonymousLaunch() async throws {
+        struct Denied: CredentialStore {
+            func password(forKey key: String) throws -> String? { throw CredentialStoreError.keychain(-25293) }
+            func setPassword(_ password: String, forKey key: String) throws { XCTFail("Unexpected write") }
+            func removePassword(forKey key: String) throws { XCTFail("Unexpected removal") }
+        }
+        var proxy = ProxySettings(name: "Demo", kind: .socks5, host: "192.0.2.10", port: 1080, username: "example")
+        let profile = Profile(name: "Shared", mode: .ephemeral, proxyID: proxy.id)
+        let denied = CredentialStoreError.keychain(-25293)
+        XCTAssertTrue(denied.accessDenied)
+        XCTAssertEqual(DisplayText.describe(denied), DisplayText.describe(CredentialStoreError.keychain(-25308)))
+        XCTAssertFalse(DisplayText.describe(denied).contains("-25293"))
+        XCTAssertThrowsError(try RunnerMain.startupCredentials(profile: profile, proxy: proxy, source: Denied())) {
+            XCTAssertEqual($0 as? CredentialStoreError, denied)
+        }
+        let model = ManagerModel(workspace: workspace, credentials: Denied())
+        do {
+            _ = try await model.credentialPreview(for: proxy.credentialKey)
+            XCTFail("Expected an access error")
+        } catch { XCTAssertEqual(error as? CredentialStoreError, denied) }
+        proxy.username = nil
+        XCTAssertNil(try RunnerMain.startupCredentials(profile: profile, proxy: proxy, source: Denied()).password)
+    }
+
+    /// 模拟更新应用后，系统不允许新版读取或改写旧钥匙串项，但仍允许创建新项。
+    private struct UpgradedStore: CredentialStore {
+        let deniedKey: String
+        let values = InMemoryCredentialStore()
+
+        func password(forKey key: String) throws -> String? {
+            if key == deniedKey { throw CredentialStoreError.keychain(-25293) }
+            return try values.password(forKey: key)
+        }
+
+        func setPassword(_ password: String, forKey key: String) throws {
+            XCTAssertNotEqual(key, deniedKey)
+            try values.setPassword(password, forKey: key)
+        }
+
+        func removePassword(forKey key: String) throws {
+            XCTAssertNotEqual(key, deniedKey)
+            try values.removePassword(forKey: key)
+        }
+    }
+
+    func testReplacingDeniedPrivatePasswordSurvivesReopenAndRunnerStartup() async throws {
+        let profile = Profile(name: "Sample", mode: .ephemeral,
+                              privateProxy: .init(kind: .socks5, host: "192.0.2.7", port: 1080, username: "sample"))
+        try workspace.profiles.insert(profile)
+        let store = UpgradedStore(deniedKey: ProfileProxy.credentialKey(for: profile.id))
+        let manager = ManagerModel(workspace: workspace, credentials: store)
+        var draft = ProfileEditorValues(original: profile)
+        draft.proxyPassword = "replacement-fixture"
+        try await manager.updateProfileProxy(for: profile, values: draft)
+
+        let reopened = ManagerModel(workspace: workspace, credentials: store)
+        let saved = try XCTUnwrap(reopened.profile(profile.id))
+        let values = ProfileEditorValues(original: saved)
+        let key = try XCTUnwrap(values.proxyPasswordKey(original: saved))
+        XCTAssertNotEqual(key, store.deniedKey)
+        let displayed = try await reopened.credentialPreview(for: key)
+        XCTAssertEqual(displayed, draft.proxyPassword)
+        XCTAssertTrue(values.proxyPassword.isEmpty)
+        XCTAssertEqual(try values.privateProxy(), saved.privateProxy)
+        let proxy = try XCTUnwrap(saved.privateProxy).settings(for: saved.id)
+        let startup = try RunnerMain.startupCredentials(profile: saved, proxy: proxy, source: store)
+        XCTAssertEqual(startup.password, displayed)
+        let output = try WebViewConfigurationFactory(credentials: startup.store).make(profile: saved, proxy: proxy)
+        XCTAssertEqual(output.configuration.websiteDataStore.proxyConfigurations.first?.allowFailover, false)
+        let copy = try XCTUnwrap(reopened.duplicate(saved))
+        let copyKey = try XCTUnwrap(copy.privateProxy?.credentialKey(for: copy.id))
+        XCTAssertNotEqual(copyKey, key)
+        XCTAssertEqual(try store.password(forKey: copyKey), displayed)
+        XCTAssertFalse(try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8).contains(draft.proxyPassword))
+    }
+
+    func testReplacingDeniedSharedPasswordKeepsProxyIdentityAndChain() throws {
+        var proxy = ProxySettings(name: "Entry", kind: .socks5, host: "192.0.2.8", port: 1080, username: "sample")
+        try workspace.insertProxy(proxy)
+        let exit = ProxySettings(name: "Exit", kind: .httpConnect, host: "192.0.2.9", port: 8080, upstream: .proxy(proxy.id))
+        try workspace.insertProxy(exit)
+        let store = UpgradedStore(deniedKey: proxy.credentialKey)
+        let manager = ManagerModel(workspace: workspace, credentials: store)
+        proxy.name = "Edited"
+        try manager.saveProxy(proxy, password: nil, isNew: false)
+        XCTAssertEqual(try workspace.proxies.record(id: proxy.id), proxy)
+        XCTAssertThrowsError(try ProxyChainBuilder.resolve(exit, in: workspace, credentials: store))
+        try manager.saveProxy(proxy, password: "replacement-fixture", isNew: false)
+        let saved = try XCTUnwrap(try workspace.proxies.record(id: proxy.id))
+        XCTAssertNotEqual(saved.credentialKey, store.deniedKey)
+        let chain = try XCTUnwrap(ProxyChainBuilder.resolve(exit, in: workspace, credentials: store))
+        XCTAssertEqual(chain.entry["password"], .string("replacement-fixture"))
+        XCTAssertFalse(try String(contentsOf: root.appendingPathComponent("proxies.json"), encoding: .utf8).contains("replacement-fixture"))
+    }
+
     func testAuthenticatedProxyIsReusableAndUsesExistingWebKitPath() throws {
         let proxy = ProxySettings(name: "Shared", kind: .httpConnect, host: "127.0.0.1", port: 8080, username: "user")
         try model.saveProxy(proxy, password: "secret-password", isNew: true)
@@ -52,6 +167,10 @@ final class ProxyManagementTests: XCTestCase {
         try workspace.profiles.insert(profile)
         var draft = ProfileEditorValues(original: profile)
         draft.copyProxyParameters(from: source)
+        let sourceKey = try XCTUnwrap(draft.proxyPasswordKey(original: profile))
+        XCTAssertEqual(sourceKey, source.credentialKey)
+        let preview = try await model.credentialPreview(for: sourceKey)
+        XCTAssertEqual(preview, "sample-private-key")
         draft.ipLookupService = .ipFoxy
         XCTAssertTrue(draft.proxyPassword.isEmpty)
         XCTAssertEqual(try draft.outbound(), .privateProxy(source.privateProxy))
@@ -65,7 +184,9 @@ final class ProxyManagementTests: XCTestCase {
         XCTAssertEqual(try credentials.password(forKey: key), "sample-private-key")
         XCTAssertEqual(try credentials.password(forKey: source.credentialKey), "sample-private-key")
         XCTAssertFalse(try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8).contains("sample-private-key"))
+        XCTAssertEqual(ProfileEditorValues(original: saved).proxyPasswordKey(original: saved), key)
         draft.proxyHost = "192.0.2.31"
+        XCTAssertNil(draft.proxyPasswordKey(original: saved))
         XCTAssertNil(try model.profileProxyPassword(for: draft))
         do {
             try await model.updateProfileProxy(for: saved, values: draft)
@@ -197,6 +318,30 @@ final class ProxyManagementTests: XCTestCase {
         XCTAssertThrowsError(try model.saveProxy(edited, password: "new", isNew: false))
         XCTAssertEqual(try workspace.proxies.record(id: proxy.id), proxy)
         XCTAssertEqual(try credentials.password(forKey: proxy.credentialKey), "old")
+    }
+
+    func testUnchangedPrivateProxyNeedsNoCredentialAccessForMetadataEdits() async throws {
+        struct UnavailableCredentials: CredentialStore {
+            func password(forKey key: String) throws -> String? { throw CredentialStoreError.keychain(-25308) }
+            func setPassword(_ password: String, forKey key: String) throws { throw CredentialStoreError.keychain(-25308) }
+            func removePassword(forKey key: String) throws { XCTFail("Unexpected removal") }
+        }
+        let model = ManagerModel(workspace: workspace, credentials: UnavailableCredentials())
+        let original = Profile(name: "Sample", mode: .ephemeral,
+                               privateProxy: .init(kind: .socks5, host: "192.0.2.17", port: 1080, username: "sample"))
+        try workspace.profiles.insert(original)
+        var edited = original
+        edited.notes = "Updated"
+        try model.save(edited, isNew: false, expectedProfile: original)
+        var values = ProfileEditorValues(original: edited)
+        values.ipLookupService = .ipFoxy
+        try await model.updateProfileProxy(for: edited, values: values)
+        let saved = try XCTUnwrap(try workspace.profiles.record(id: original.id))
+        XCTAssertEqual(saved.privateProxy, original.privateProxy)
+        XCTAssertEqual(saved.notes, edited.notes)
+        XCTAssertEqual(saved.ipLookupService, .ipFoxy)
+        XCTAssertThrowsError(try model.save(saved, isNew: false, privateProxyPassword: "fixture-only"))
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), saved)
     }
 
     func testCredentialFailureDoesNotSaveMetadata() throws {

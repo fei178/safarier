@@ -25,6 +25,33 @@ final class InlineProfileEditorTests: XCTestCase {
         return profile
     }
 
+    func testNewProfileDraftDefaultsToRandomPresetAndExistingSystemChoiceStaysNil() throws {
+        let model = ManagerModel(workspace: workspace)
+        let selected = try XCTUnwrap(model.newProfileEditor.values.deviceModel)
+        XCTAssertNotNil(MacDeviceModel.preset(selected))
+
+        let existing = Profile(name: "Follow System", mode: .persistent)
+        XCTAssertNil(model.editor(for: existing).values.deviceModel)
+    }
+
+    func testSelectingNewProfileRerollsDeviceModelWithoutDroppingDraft() throws {
+        let model = ManagerModel(workspace: workspace)
+        let editor = model.newProfileEditor
+        let first = try XCTUnwrap(editor.values.deviceModel)
+        editor.values.name = "Draft"
+
+        model.startNewProfile()
+        let second = try XCTUnwrap(editor.values.deviceModel)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(editor.values.name, "Draft")
+        XCTAssertEqual(model.selection, .newProfile)
+
+        model.startNewProfile()
+        let third = try XCTUnwrap(editor.values.deviceModel)
+        XCTAssertNotEqual(second, third)
+        XCTAssertEqual(editor.values.name, "Draft")
+    }
+
     func testOrganizationDraftCancelSaveAndDuplicate() async throws {
         let profile = try insert("Sample")
         let model = ManagerModel(workspace: workspace)
@@ -163,6 +190,230 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertEqual(model.profileEditorFocus, .notes)
         XCTAssertEqual(editor.values.name, "Unsaved")
         XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
+    }
+
+    func testSensitiveCopyExpiresWithoutClearingLaterClipboardContents() async throws {
+        let board = NSPasteboard(name: NSPasteboard.Name("safarier.test.\(UUID())"))
+        defer { board.releaseGlobally() }
+        let marker = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        XCTAssertTrue(AccountCopyButton.copy("test-value", sensitive: true, to: board, expiresAfter: 0))
+        XCTAssertEqual(board.string(forType: .string), "test-value")
+        XCTAssertTrue(board.types?.contains(marker) == true)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertNil(board.string(forType: .string))
+        XCTAssertTrue(AccountCopyButton.copy("test-value", sensitive: true, to: board, expiresAfter: 0))
+        XCTAssertTrue(AccountCopyButton.copy("newer", sensitive: false, to: board))
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(board.string(forType: .string), "newer")
+        XCTAssertFalse(board.types?.contains(marker) == true)
+    }
+
+    func testPlatformCellPrefersNamedAccountAndRespectsSelection() {
+        let empty = ProfilePlatformAccount(platform: "example.org")
+        let filled = ProfilePlatformAccount(platform: "amazon.com", username: "sample@example.org")
+        let accounts = [empty, filled]
+        XCTAssertEqual(ProfileAccountCell.displayedAccount(in: accounts, selected: nil), filled)
+        XCTAssertEqual(ProfileAccountCell.displayedAccount(in: accounts, selected: empty.id), empty)
+        XCTAssertEqual(ProfileAccountCell.displayedAccount(in: [filled], selected: empty.id), filled)
+        XCTAssertNil(ProfileAccountCell.displayedAccount(in: [], selected: filled.id))
+    }
+
+    func testPlatformCellUsesPlainPasswordAndDoesNotTreat2FAAsPassword() {
+        let empty = ProfilePlatformAccount(platform: "example.org")
+        var account = ProfilePlatformAccount(platform: "example.net")
+        for password in [false, true] {
+            for factor in [false, true] {
+                account.password = password ? "fixture-password" : nil
+                account.passwordReference = nil
+                account.twoFactorReference = factor ? UUID() : nil
+                XCTAssertEqual(account.hasPassword, password)
+                XCTAssertEqual(ProfileAccountCell.displayedAccount(in: [empty, account], selected: nil),
+                               password || factor ? account : empty)
+            }
+        }
+    }
+
+    func testLegacyPasswordsMigrateInBatchWithoutChanging2FA() async throws {
+        let credentials = InMemoryCredentialStore()
+        let password = UUID(), secondPassword = UUID(), factor = UUID()
+        var account = ProfilePlatformAccount(platform: "example.org", username: "sample")
+        account.passwordReference = password
+        account.twoFactorReference = factor
+        let profile = Profile(name: "Legacy", mode: .persistent, accounts: [account])
+        var secondAccount = ProfilePlatformAccount(platform: "example.net", username: "sample-two")
+        secondAccount.passwordReference = secondPassword
+        let secondProfile = Profile(name: "Legacy two", mode: .persistent, accounts: [secondAccount])
+        try workspace.profiles.saveProfiles([profile, secondProfile], creating: .init(),
+                                            accountSecrets: [password: "fixture-password", secondPassword: "fixture-password-two", factor: "fixture-factor"],
+                                            credentials: credentials)
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        await model.migrateLegacyAccountPasswords()
+        let migrated = try XCTUnwrap(workspace.profiles.record(id: profile.id)?.accounts.first)
+        XCTAssertEqual(migrated.password, "fixture-password")
+        XCTAssertNil(migrated.passwordReference)
+        XCTAssertEqual(migrated.twoFactorReference, factor)
+        let migratedSecond = try XCTUnwrap(workspace.profiles.record(id: secondProfile.id)?.accounts.first)
+        XCTAssertEqual(migratedSecond.password, "fixture-password-two")
+        XCTAssertNil(migratedSecond.passwordReference)
+        XCTAssertNil(try credentials.password(forKey: ProfilePlatformAccount.credentialKey(for: password)))
+        XCTAssertNil(try credentials.password(forKey: ProfilePlatformAccount.credentialKey(for: secondPassword)))
+        XCTAssertEqual(try credentials.password(forKey: ProfilePlatformAccount.credentialKey(for: factor)), "fixture-factor")
+        let json = try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8)
+        XCTAssertTrue(json.contains("fixture-password"))
+        XCTAssertTrue(json.contains("fixture-password-two"))
+        XCTAssertFalse(json.contains("fixture-factor"))
+    }
+
+    func testFailedPreviewPreservesBothReferencesWhenEditingUsername() async throws {
+        struct Blocked: CredentialStore {
+            func password(forKey key: String) throws -> String? { throw CredentialStoreError.keychain(-25308) }
+            func setPassword(_ password: String, forKey key: String) throws { XCTFail("Unexpected replacement") }
+            func removePassword(forKey key: String) throws { XCTFail("Unexpected removal") }
+        }
+        let credentials = InMemoryCredentialStore()
+        let password = UUID(), factor = UUID()
+        var account = ProfilePlatformAccount(platform: "example.org")
+        account.passwordReference = password
+        account.twoFactorReference = factor
+        let original = Profile(name: "Preview", mode: .ephemeral, accounts: [account])
+        try workspace.profiles.saveProfiles([original], creating: .init(), accountSecrets: [password: "fixture-password", factor: "fixture-factor"], credentials: credentials)
+        let model = ManagerModel(workspace: workspace, credentials: Blocked())
+        let key = ProfilePlatformAccount.credentialKey(for: password)
+        do {
+            _ = try await model.credentialPreview(for: key)
+            XCTFail("Blocked preview must not look like an empty value")
+        } catch CredentialStoreError.keychain(-25308) {}
+        var draft = ProfileEditorValues(original: original)
+        draft.accounts[0].account.username = "name@example.org"
+        try model.updateProfileAccounts(for: original, values: draft)
+        let saved = try XCTUnwrap(try workspace.profiles.record(id: original.id)?.accounts.first)
+        XCTAssertEqual(saved.username, "name@example.org")
+        XCTAssertEqual(saved.passwordReference, password)
+        XCTAssertEqual(saved.twoFactorReference, factor)
+        XCTAssertEqual(try credentials.password(forKey: key), "fixture-password")
+    }
+
+    func testAccountQuickEditPreservesExistingReferencesAndRejectsStaleDrafts() async throws {
+        let credentials = InMemoryCredentialStore()
+        let password = UUID(), factor = UUID()
+        var first = ProfilePlatformAccount(platform: "amazon.com", username: "sample@example.org")
+        first.passwordReference = password
+        first.twoFactorReference = factor
+        let second = ProfilePlatformAccount(platform: "example.org", username: " second ")
+        let initial = Profile(name: "Original", mode: .persistent, privateProxy: .init(kind: .socks5, host: "192.0.2.1", port: 1080),
+                              accounts: [first, second])
+        let copy = initial.duplicated(name: "Copy")
+        try workspace.profiles.saveProfiles([initial, copy], creating: .init(), accountSecrets: [password: "sample-password", factor: "sample-factor"], credentials: credentials)
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        await model.migrateLegacyAccountPasswords()
+        let original = try XCTUnwrap(workspace.profiles.record(id: initial.id))
+        let migratedCopy = try XCTUnwrap(workspace.profiles.record(id: copy.id))
+        XCTAssertEqual(original.accounts[0].password, "sample-password")
+        XCTAssertNil(original.accounts[0].passwordReference)
+        XCTAssertEqual(migratedCopy.accounts[0].password, "sample-password")
+        XCTAssertNil(migratedCopy.accounts[0].passwordReference)
+        let full = model.editor(for: original)
+        XCTAssertFalse(full.hasChanges)
+        let quick = ProfileEditorState(original: original)
+        let preview = try await model.credentialPreview(for: ProfilePlatformAccount.credentialKey(for: factor))
+        XCTAssertEqual(preview, "sample-factor")
+        XCTAssertTrue(quick.values.accountSecrets.isEmpty)
+        quick.values.accounts.removeAll()
+        quick.reset(to: original)
+        XCTAssertEqual(try workspace.profiles.record(id: original.id), original)
+        XCTAssertEqual(quick.values.accounts.map(\.account), original.accounts)
+        XCTAssertTrue(quick.values.accountSecrets.isEmpty)
+        quick.values.startupTabs[0].isEnabled = false
+        try workspace.profiles.mutate(id: original.id) { $0.notes = "Concurrent notes" }
+        try model.updateProfileAccounts(for: original, values: quick.values)
+        let paused = try XCTUnwrap(model.profile(original.id))
+        XCTAssertEqual(paused.accounts, original.accounts)
+        XCTAssertEqual(paused.notes, "Concurrent notes")
+        XCTAssertEqual(paused.privateProxy, original.privateProxy)
+        XCTAssertEqual(full.original, paused)
+        XCTAssertFalse(full.hasChanges)
+        XCTAssertTrue(paused.startupURLs.isEmpty)
+        let originalPassword = try await model.credentialPreview(for: ProfilePlatformAccount.credentialKey(for: password))
+        XCTAssertNil(originalPassword)
+        quick.values.accounts[0].password = "sample-new"
+        quick.values.accounts[0].account.username = "new@example.org"
+        XCTAssertThrowsError(try model.updateProfileAccounts(for: original, values: quick.values))
+        try model.updateProfileAccounts(for: paused, values: quick.values)
+        let saved = try XCTUnwrap(workspace.profiles.record(id: original.id))
+        XCTAssertEqual(saved.accounts[0].twoFactorReference, factor)
+        XCTAssertEqual(saved.accounts[0].password, "sample-new")
+        XCTAssertNil(saved.accounts[0].passwordReference)
+        XCTAssertEqual(saved.accounts[1], second)
+        let sharedPassword = try await model.credentialPreview(for: ProfilePlatformAccount.credentialKey(for: password))
+        XCTAssertEqual(sharedPassword, originalPassword)
+        XCTAssertEqual(try workspace.profiles.record(id: copy.id), migratedCopy)
+        XCTAssertEqual(try credentials.password(forKey: ProfilePlatformAccount.credentialKey(for: factor)), "sample-factor")
+        let json = try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8)
+        XCTAssertTrue(json.contains("sample-new"))
+        XCTAssertTrue(json.contains("sample-password"))
+        XCTAssertFalse(json.contains("sample-factor"))
+        var stale = ProfileEditorValues(original: paused)
+        stale.accounts.removeAll()
+        XCTAssertThrowsError(try model.updateProfileAccounts(for: paused, values: stale))
+        XCTAssertEqual(try workspace.profiles.record(id: saved.id), saved)
+    }
+
+    func testManagerOrderTabIsEditableWithoutAddingAnAccountOrRewritingNotes() throws {
+        var profile = try insert("Sample")
+        profile.notes = "Notes only"
+        try workspace.profiles.mutate(id: profile.id) { $0.notes = profile.notes }
+        let model = ManagerModel(workspace: workspace, credentials: InMemoryCredentialStore())
+        let editor = model.editor(for: profile)
+        let orders = try XCTUnwrap(ProfilePlatformAccount(platform: "amazon.com").defaultTab?.url)
+        XCTAssertFalse(editor.hasChanges)
+        XCTAssertEqual(editor.values.startupTabs.map(\.webURL), [orders])
+        XCTAssertEqual(ProfileEditorValues(original: nil).startupTabs.map(\.webURL), [orders])
+        var draft = editor.values
+        draft.startupTabs.removeAll()
+        XCTAssertEqual(try workspace.profiles.record(id: profile.id), profile)
+        try model.updateProfileAccounts(for: profile, values: draft)
+        let saved = try XCTUnwrap(workspace.profiles.record(id: profile.id))
+        XCTAssertTrue(ProfileEditorValues(original: saved).startupTabs.isEmpty)
+        XCTAssertTrue(saved.accounts.isEmpty)
+        XCTAssertEqual(saved.notes, profile.notes)
+        draft.startupTabs = [.init(url: "https://example.org/")]
+        XCTAssertThrowsError(try model.updateProfileAccounts(for: profile, values: draft))
+    }
+
+    func testAccountDraftStoresNewPasswordInlineAndPreservesMissingLegacyPassword() async throws {
+        let credentials = InMemoryCredentialStore()
+        let legacyPasswordReference = UUID()
+        var legacyAccount = ProfilePlatformAccount(platform: "example.net", username: "legacy@example.org")
+        legacyAccount.passwordReference = legacyPasswordReference
+        let profile = Profile(name: "Sample", mode: .persistent, accounts: [legacyAccount])
+        try workspace.profiles.saveProfiles([profile], creating: .init(),
+                                            accountSecrets: [legacyPasswordReference: "fixture-legacy"], credentials: credentials)
+        try credentials.removePassword(forKey: ProfilePlatformAccount.credentialKey(for: legacyPasswordReference))
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        await model.migrateLegacyAccountPasswords()
+        var values = ProfileEditorValues(original: profile)
+        values.accounts.append(.init(account: .init(platform: "amazon.com")))
+        XCTAssertEqual(values.startupTabs.count, 1)
+        values.accounts[1].account.platform = "example.org"
+        XCTAssertTrue(values.startupTabs.isEmpty)
+        values.startupTabs = [.init(url: "https://example.org/", isEnabled: false)]
+        values.accounts[1].account.platform = "amazon.com"
+        values.accounts[0].account.username = "updated@example.org"
+        values.accounts[1].password = "fixture-only"
+        try model.updateProfileAccounts(for: profile, values: values)
+        let saved = try XCTUnwrap(model.profile(profile.id))
+        XCTAssertEqual(saved.startupTabs.map(StartupTabDraft.init), values.startupTabs)
+        XCTAssertEqual(saved.accounts[0].username, "updated@example.org")
+        XCTAssertEqual(saved.accounts[0].passwordReference, legacyPasswordReference)
+        XCTAssertNil(saved.accounts[0].password)
+        XCTAssertEqual(saved.accounts[1].password, "fixture-only")
+        XCTAssertNil(saved.accounts[1].passwordReference)
+        let resolvedPassword = try await saved.accounts[1].resolvedPassword(in: credentials)
+        XCTAssertEqual(resolvedPassword, "fixture-only")
+        do {
+            _ = try await ProfilePlatformAccount.secret(for: legacyPasswordReference, in: credentials)
+            XCTFail("Missing legacy credential unexpectedly read")
+        } catch ProfileAccountError.missingSecret {}
     }
 
     func testDuplicatingWhileFilteredRequestsRevealWithoutClearingTheFilter() throws {

@@ -34,7 +34,7 @@ enum LicenseActivationWindow {
 
     private static func prompt(requestCode: String, enteredCode: String) -> String? {
         let panel = ActivationPanel(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "Safarier"
+        panel.title = L10n.applicationName
         panel.isReleasedWhenClosed = false
         var submittedCode: String?
         let form = ActivationForm(requestCode: requestCode, enteredCode: enteredCode) { code in
@@ -92,7 +92,7 @@ private struct ActivationForm: View {
                     .frame(width: 48, height: 48)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Safarier 尚未授权").font(.title2.bold())
+                    Text("起源浏览器尚未授权").font(.title2.bold())
                     Text("请把本机认证串发给授权管理员，取得授权码后粘贴到下方。授权成功后会保存在这台电脑上。")
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -137,7 +137,7 @@ private struct ActivationForm: View {
                 Spacer()
                 Button("退出") { finish(nil) }
                     .keyboardShortcut(.cancelAction)
-                Button("激活 Safarier") { finish(enteredCode) }
+                Button("激活起源浏览器") { finish(enteredCode) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(enteredCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }

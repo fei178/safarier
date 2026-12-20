@@ -5,6 +5,8 @@ import Foundation
 /// 需要插值时键里写 `%@` / `%lld` / `%lf`（和 SwiftUI 的 `LocalizedStringKey` 一致），调用处传参数。
 /// 查不到翻译时返回中文原文，等同于没做本地化。
 public enum L10n {
+    public static let applicationName = text("起源浏览器")
+
     public static func text(_ key: String, _ arguments: CVarArg...) -> String {
         let format = NSLocalizedString(key, comment: "")
         guard !arguments.isEmpty else { return format }

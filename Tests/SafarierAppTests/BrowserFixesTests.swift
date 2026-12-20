@@ -324,6 +324,7 @@ final class BrowserFixesTests: XCTestCase {
         badge.frame = NSRect(origin: .zero, size: badge.fittingSize)
         badge.layoutSubtreeIfNeeded()
         let dot = badge.convert(badge.dot.bounds, from: badge.dot)
+        XCTAssertNotNil((badge.dot.subviews.first as? NSImageView)?.image)
         XCTAssertEqual(dot.width, ProfileBadge.dotDiameter)
         XCTAssertEqual(dot.height, ProfileBadge.dotDiameter)
         XCTAssertEqual(badge.dot.layer?.cornerRadius, ProfileBadge.dotDiameter / 2, "是圆，不是圆角方块")

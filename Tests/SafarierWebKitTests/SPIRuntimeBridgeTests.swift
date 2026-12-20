@@ -93,6 +93,7 @@ final class SPIRuntimeBridgeTests: XCTestCase {
         XCTAssertFalse(try SPIRuntimeBridge.getBool(symbols.peerConnectionGetter, on: configuration.preferences).get())
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        XCTAssertTrue(try XCTUnwrap(WebViewSPI.userAgent(of: webView)).contains("AppleWebKit/"))
         try SPIRuntimeBridge.setDouble(1, DeviceSimulation.setter, on: webView).get()
         XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), 1)
         defer { _ = SPIRuntimeBridge.setDouble(0, DeviceSimulation.setter, on: webView) }
@@ -107,6 +108,7 @@ final class SPIRuntimeBridgeTests: XCTestCase {
         func encoding(_ cls: AnyClass, _ name: String) -> String? {
             class_getInstanceMethod(cls, NSSelectorFromString(name)).flatMap { method_getTypeEncoding($0) }.map { String(cString: $0) }
         }
+        XCTAssertEqual(encoding(WKWebView.self, WebViewSPI.userAgentGetter), "@16@0:8")
         let store = DataStoreManager.Symbols.webKit
         let configuration: AnyClass = try XCTUnwrap(NSClassFromString(store.configurationClass), "本机 WebKit 应当有数据存储配置类")
         XCTAssertEqual(encoding(configuration, store.nonPersistentInitializer), "@16@0:8")

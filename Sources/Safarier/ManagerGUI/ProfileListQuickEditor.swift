@@ -45,16 +45,18 @@ struct ProfileListQuickEditor: View {
                                     .foregroundStyle(value.count > Profile.maxNameLength ? Color.red : .secondary)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                             } else {
-                                TextEditor(text: $value).font(.body).scrollContentBackground(.hidden)
+                                TextEditor(text: $value).font(.system(size: 14)).lineSpacing(4)
+                                    .scrollContentBackground(.hidden).autocorrectionDisabled()
                                     .focused($focused).accessibilityLabel("备注")
                             }
                         }
-                        .padding(8).frame(maxWidth: .infinity).frame(height: 76)
+                        .padding(field == .notes ? 12 : 8).frame(maxWidth: .infinity)
+                        .frame(height: field == .notes ? 248 : 76)
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
                         .overlay(RoundedRectangle(cornerRadius: 5)
                             .strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.4)))
                         if let error { Text(error).foregroundStyle(.red).font(.caption) }
-                    }
+                    }.frame(width: field == .notes ? 560 : nil)
                 }
                 GridRow {
                     Color.clear.gridCellUnsizedAxes([.vertical, .horizontal])
@@ -66,7 +68,7 @@ struct ProfileListQuickEditor: View {
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 15)
         }
-        .padding(24).frame(width: 560)
+        .padding(24).frame(width: field == .notes ? 740 : 560)
         .task { await Task.yield(); focused = true }
         .onExitCommand { dismiss() }
         .onChange(of: value) { error = nil }

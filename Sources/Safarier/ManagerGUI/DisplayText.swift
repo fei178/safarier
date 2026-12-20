@@ -69,15 +69,15 @@ enum DisplayText {
     static func spi(_ feature: SPIFeatures) -> (title: String, detail: String) {
         switch feature {
         case .fingerprintingProtections:
-            return (L10n.text("高级隐私保护"), L10n.text("开启 Safari 原生反指纹保护，对 Canvas、WebGL、Audio 采样按会话加噪，并隐藏真实窗口外框尺寸"))
+            return (L10n.text("高级隐私保护"), L10n.text("开启起源浏览器原生反指纹保护，对 Canvas、WebGL、Audio 采样按会话加噪，并隐藏真实窗口外框尺寸"))
         case .engineTimeZone:
             return (L10n.text("引擎层时区同步"), L10n.text("将网页与 Worker 内的 JavaScript 时区同步为当前环境的时区设置"))
         case .disableWebRTC:
             return (L10n.text("关闭 WebRTC"), L10n.text("禁用网页 RTCPeerConnection，防止绕过代理泄露真实 IP"))
         case .safariAPIs:
-            return (L10n.text("Safari 专有接口与字体"), L10n.text("开启真 Safari 具备的 Apple Pay、推送、媒体设备接口，并像真 Safari 一样屏蔽用户自行安装的字体"))
+            return (L10n.text("起源浏览器接口与字体"), L10n.text("启用 Apple Pay、推送和媒体设备接口，并屏蔽用户自行安装的字体"))
         case .webGPU:
-            return (L10n.text("WebGPU 硬件加速"), L10n.text("开启 navigator.gpu 接口（macOS 15 真 Safari 默认未开启，仅在网页需要时打开）"))
+            return (L10n.text("WebGPU 硬件加速"), L10n.text("开启 navigator.gpu 接口（macOS 15 上默认关闭，仅在网页需要时打开）"))
         case .fontAllowlist:
             return (L10n.text("按语言收窄字体"), L10n.text("按环境语言过滤内置及下载的中日韩专用字体；英文环境隐藏宋体、冬青黑体、苹方等字族，保留常用字体和通用字符回退"))
         default:
@@ -117,7 +117,7 @@ enum DisplayText {
     }
 
     /// 机型模拟实际做了什么（2026-10-24 本机与真 Safari 对比实测）。
-    static let deviceModelNote = L10n.text("视口尺寸和纵横比、devicePixelRatio、显示器分辨率与可用区域、P3 色域和 HDR（网页的 color-gamut / dynamic-range 媒体查询）按机型设置，宿主机屏幕放不下时初始窗口等比缩小。高级隐私保护和机型互不影响：开启时网页的 screen 和 outer 尺寸随视口收敛，和真 Safari 无痕窗口一样；关闭时网页的 screen 报目标机型显示器的分辨率（台式机按搭配的显示器算），可用高度扣掉菜单栏。CPU 核数和 GPU 名称按真 Safari 的规则给：WebKit 只报 4 或 8 核、GPU 一律写「Apple GPU」，所以这几款机型在真 Safari 里都是 8 核 · Apple GPU，写成芯片规格反而露馅。")
+    static let deviceModelNote = L10n.text("视口尺寸和纵横比、devicePixelRatio、显示器分辨率与可用区域、P3 色域和 HDR（网页的 color-gamut / dynamic-range 媒体查询）按机型设置，宿主机屏幕放不下时初始窗口等比缩小。高级隐私保护和机型互不影响：开启时网页的 screen 和 outer 尺寸随视口收敛；关闭时网页的 screen 报目标机型显示器的分辨率（台式机按搭配的显示器算），可用高度扣掉菜单栏。WebKit 报告 4 或 8 个 CPU 核心，GPU 显示为「Apple GPU」。")
 
     static let followProxy = L10n.text("跟随代理（按出口 IP 自动匹配）")
 
@@ -187,6 +187,10 @@ enum DisplayText {
     /// 错误说明。订阅解析错误里可能带着整行链接（含密码），这里只显示协议名。
     static func describe(_ error: Error) -> String {
         switch error {
+        case let error as CredentialStoreError where error.accessDenied:
+            return L10n.text("无法读取已保存的凭据，请重新填写并保存。")
+        case is CredentialStoreError:
+            return L10n.text("无法读取或保存凭据。")
         case is ProxyValidationError:
             return L10n.text("请填写服务器地址和 1–65535 之间的端口。")
         case let error as ProfileValidationError:
@@ -238,11 +242,17 @@ enum DisplayText {
             case .subscriptionNotFound: return L10n.text("绑定的订阅已经不存在。")
             case .nodeNotFound(let subscription, let node): return L10n.text("订阅「%@」里没有节点「%@」。", subscription, node)
             case .extensionSourceNotFound(let path): return L10n.text("扩展来源不存在：%@。", path)
+            case .invalidExtensionArchive: return L10n.text("无法解压扩展。请使用有效的 ZIP，解压前后均不超过 256 MiB，不含链接，且最多 10000 项。")
+            case .multipleExtensionManifests: return L10n.text("ZIP 中有多个 manifest.json。请解压后选择要导入的扩展目录。")
             case .invalidExtensionManifest: return L10n.text("扩展的 manifest.json 无效或缺失。")
             case .unsupportedExtensionManifestVersion(let version): return L10n.text("不支持的扩展 manifest 版本：%@。", String(describing: version))
             case .extensionAlreadyInstalled(let name): return L10n.text("扩展已经安装：%@。", name)
             case .extensionNotFound(let id): return L10n.text("扩展不存在：%@。", id.uuidString)
             case .extensionNameNotFound(let name): return L10n.text("找不到扩展：%@。", name)
+            case .ambiguousExtensionName(let name): return L10n.text("有多个名为「%@」的扩展，请在扩展管理中选择要删除的版本。", name)
+            case .extensionMismatch: return L10n.text("安装包与所选扩展不匹配，请选择同一扩展的新版本。")
+            case .extensionVersionNotNewer: return L10n.text("请选择版本号高于当前版本的安装包。")
+            case .extensionChanged: return L10n.text("扩展已在其他位置更新，请刷新后重试。")
             }
         case let error as SingboxProcessError:
             return error.description

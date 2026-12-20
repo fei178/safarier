@@ -19,6 +19,7 @@ struct SafarierAppView: View {
             case .newProxy: ProxyEditorView(model: model, original: nil)
             case .editProxy(let proxy): ProxyEditorView(model: model, original: proxy)
             case .importCookies(let profile): CookieImportView(model: model, profile: profile)
+            case .installExtension(let package): ExtensionInstallView(model: model, package: package)
             }
         }
         .confirmationDialog(
@@ -67,6 +68,8 @@ struct SafarierAppView: View {
             }
         case .proxies, .subscriptions:
             resourceList
+        case .extensions:
+            ExtensionManagementView(model: model)
         case nil:
             ProfileManagementView(model: model)
         }
@@ -118,6 +121,7 @@ struct SafarierAppView: View {
         case .purgeProfile(let profile): return L10n.text("清理「%@」的沙盒数据？", profile.name)
         case .deleteSubscription(let subscription): return L10n.text("删除订阅「%@」？", subscription.name)
         case .deleteProxy(let proxy): return L10n.text("删除代理「%@」？", proxy.name)
+        case .deleteExtension(let record): return L10n.text("删除扩展「%@」%@？", record.name, record.version)
         case nil: return ""
         }
     }
@@ -136,6 +140,8 @@ struct SafarierAppView: View {
             Button("清理", role: .destructive) { model.purgeData(profile) }
         case .deleteSubscription(let subscription):
             Button("删除", role: .destructive) { model.delete(subscription) }
+        case .deleteExtension(let record):
+            Button("删除", role: .destructive) { model.delete(record) }
         case .deleteProxy(let proxy):
             Button("删除", role: .destructive) {
                 do { try model.deleteProxy(proxy) }
@@ -155,6 +161,8 @@ struct SafarierAppView: View {
             return Text("会删除这个环境的 Cookie、登录状态、本地存储和缓存，环境配置保留。此操作不能撤销。")
         case .deleteSubscription:
             return Text("只删除本地保存的订阅链接和节点缓存。")
+        case .deleteExtension:
+            return Text("将从所有环境移除此扩展并删除本机安装文件。")
         case .deleteProxy:
             return Text("删除代理配置及钥匙串中的密码。被环境或其他代理引用的代理不能删除。")
         }
@@ -169,7 +177,7 @@ struct ManagerSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 1) {
-                Button { model.selection = .newProfile } label: {
+                Button { model.startNewProfile() } label: {
                     Label("新建环境", systemImage: "plus").frame(maxWidth: .infinity, minHeight: 32)
                         .contentShape(Rectangle())
                 }
@@ -183,21 +191,15 @@ struct ManagerSidebar: View {
             .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 7))
             .padding(.bottom, 16)
             navigation("环境管理", icon: "rectangle.stack", target: nil, active: isProfilePage)
-            navigation("代理管理", icon: "network", target: .proxies, active: isProxyPage)
-            navigation("订阅管理", icon: "antenna.radiowaves.left.and.right", target: .subscriptions,
-                       active: !isProfilePage && !isProxyPage)
+            navigation("扩展管理", icon: "puzzlepiece.extension", target: .extensions, active: model.selection == .extensions)
             Spacer()
         }
         .padding(12)
-        .navigationTitle("Safarier")
+        .navigationTitle(L10n.applicationName)
     }
 
     private var isProfilePage: Bool {
         switch model.selection { case nil, .profile, .newProfile, .bulkProfiles: return true; default: return false }
-    }
-
-    private var isProxyPage: Bool {
-        switch model.selection { case .proxies, .proxy: return true; default: return false }
     }
 
     private func navigation(_ title: LocalizedStringKey, icon: String, target: ManagerModel.Selection?, active: Bool) -> some View {

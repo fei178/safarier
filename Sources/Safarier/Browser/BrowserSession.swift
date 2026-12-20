@@ -10,7 +10,11 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     static let defaultContentSize = NSSize(width: 1280, height: 800)
 
     private(set) var profile: Profile
+    private var startupTabsKey: WritableKeyPath<Profile, [StartupTab]> = \.startupTabs
+    var homeURL: URL? { profile[keyPath: startupTabsKey].first(where: \.isEnabled)?.url }
     let workspace: SafarierWorkspace
+    let loginCredentials: any CredentialStore
+    private weak var startInfo: ProfileStartInfo?
     let outboundDescription: String
     let configuration: WKWebViewConfiguration
     let extensionRuntime: (any WebExtensionRuntimeProtocol)?
@@ -32,10 +36,12 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 选了机型时，最近一次新窗口的目标视口和实际视口（屏幕放不下时等比缩小）。
     private(set) var viewportFit: ViewportFit?
     private var controllers: [BrowserWindowController] = []
+    private var extensionWindows: [BrowserExtensionWindow] = []
+    private weak var activeExtensionTab: BrowserWindowController?
     private var sourceWindows: [PageSourceWindowController] = []
     private var reportPrinted = false
     private var didFinishLaunching = false
-    private var pendingStartup: (urls: [URL], background: Bool)?
+    private var pendingStartup: (urls: [URL], background: Bool, info: ProfileStartInfo?)?
     /// 默认关闭：普通浏览时不向系统登记可远程检查的调试目标。「开发 → 允许检查网页元素」打开，
     /// ⌥⌘I / ⌥⌘C 打开检查器时也会自动打开（之后新开的窗口、网页弹窗都跟着这个值）。网页读不到它。
     private(set) var inspectable = false
@@ -64,11 +70,13 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         diagnostics: SPIDiagnostics,
         workspace: SafarierWorkspace? = nil,
         history: BrowsingHistoryStore? = nil,
-        preferences: UserDefaults = .standard
+        preferences: UserDefaults = .standard,
+        loginCredentials: any CredentialStore = KeychainCredentialStore()
     ) {
         self.profile = profile
         let workspace = workspace ?? (try! SafarierWorkspace.default())
         self.workspace = workspace
+        self.loginCredentials = loginCredentials
         self.history = history ?? BrowsingHistoryStore.store(for: profile, in: workspace)
         self.preferences = preferences
         self.outboundDescription = outboundDescription
@@ -97,6 +105,9 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         }
         self.startPageDetails = details
         super.init()
+        if #available(macOS 15.4, *), let runtime = extensionRuntime as? WebExtensionRuntime {
+            runtime.controller.delegate = self
+        }
         downloads.onChange = { [weak self] in self?.controllers.forEach { $0.downloadsChanged() } }
     }
 
@@ -107,11 +118,16 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
 
     /// 启动页签共用一个窗口，全部挂好后再统一选中第一项并决定前后台显示，避免中途切页和窗口闪烁。
-    func start(urls: [URL], background: Bool = false) {
-        let first = openWindow(url: urls.first, background: true)
+    func start(urls: [URL], background: Bool = false, info: ProfileStartInfo? = nil) {
+        let first = openWindow(url: info == nil ? urls.first : nil, background: true)
+        if let info {
+            startupTabsKey = \.managerStartupTabs
+            startInfo = info
+            first.showProfileInfo(info)
+        }
         first.window.center()
         var anchor = first
-        for url in urls.dropFirst() {
+        for url in urls.dropFirst(info == nil ? 1 : 0) {
             anchor = appendStartupTab(after: anchor, url: url)
         }
         first.window.tabGroup?.selectedWindow = first.window
@@ -123,19 +139,19 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     /// Runner 入口在 `app.run()` 之前调这里：等 `applicationDidFinishLaunching` 完成再建窗并激活，
     /// 避免窗口在 AppKit 尚未完成启动握手前抢先订到前台而偶发无法响应点击。
-    func scheduleStart(urls: [URL], background: Bool = false) {
+    func scheduleStart(urls: [URL], background: Bool = false, info: ProfileStartInfo? = nil) {
         if didFinishLaunching {
-            importInitialCookiesThenStart(urls: urls, background: background)
+            importInitialCookiesThenStart(urls: urls, background: background, info: info)
         } else {
-            pendingStartup = (urls, background)
+            pendingStartup = (urls, background, info)
         }
     }
 
-    private func importInitialCookiesThenStart(urls: [URL], background: Bool) {
+    private func importInitialCookiesThenStart(urls: [URL], background: Bool, info: ProfileStartInfo?) {
         let imports = workspace.pendingCookieImports
         do {
             guard let pending = try imports.load(for: profile.id) else {
-                start(urls: urls, background: background)
+                start(urls: urls, background: background, info: info)
                 return
             }
             let result = try CookieImportParser.parse(pending.raw, defaultDomain: pending.targetDomain)
@@ -143,7 +159,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
                 await DataStoreManager().importCookies(result.cookies, to: configuration.websiteDataStore.httpCookieStore)
                 do {
                     try imports.remove(for: profile.id)
-                    start(urls: urls, background: background)
+                    start(urls: urls, background: background, info: info)
                 } catch {
                     cookieStartupFailed(error)
                 }
@@ -162,6 +178,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private func appendStartupTab(after host: BrowserWindowController, url: URL?) -> BrowserWindowController {
         let controller = makeController(configuration: nil, contentSize: host.window.contentLayoutRect.size)
         host.window.addTabbedWindow(controller.window, ordered: .above)
+        if #available(macOS 15.4, *) { extensionTabOpened(controller) }
         show(controller, url: url, popup: false, background: true)
         return controller
     }
@@ -180,6 +197,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         // 系统设置「首选标签页打开文稿」为「始终」时，.automatic 会把新窗口并进当前窗口当标签：
         // 显示前临时禁止合并，显示后恢复（⌘T、拖动合并、合并所有窗口照常），⌘N 永远是独立窗口。
         controller.window.tabbingMode = .disallowed
+        if #available(macOS 15.4, *) { extensionWindowOpened(controller) }
         if background {
             controller.window.orderBack(nil)
         } else {
@@ -196,6 +214,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         guard let host else { return openWindow(url: url, configuration: popupConfiguration, background: background) }
         let controller = makeController(configuration: popupConfiguration, contentSize: host.window.contentLayoutRect.size)
         host.window.addTabbedWindow(controller.window, ordered: .above)
+        if #available(macOS 15.4, *) { extensionTabOpened(controller) }
         // 显式设选中的标签：后台打开时留在原标签，前台打开时切到新标签。
         host.window.tabGroup?.selectedWindow = background ? host.window : controller.window
         if background {
@@ -321,6 +340,63 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     /// 还开着的标签（测试和诊断用）。
     var openControllers: [BrowserWindowController] { controllers }
+
+    @available(macOS 15.4, *)
+    fileprivate func extensionWindow(for window: NSWindow) -> BrowserExtensionWindow? {
+        guard extensionRuntime is WebExtensionRuntime else { return nil }
+        if let existing = extensionWindows.first(where: { $0.contains(window) }) { return existing }
+        let extensionWindow = BrowserExtensionWindow(session: self, anchor: window)
+        extensionWindows.append(extensionWindow)
+        return extensionWindow
+    }
+
+    @available(macOS 15.4, *)
+    private func openExtensionWindows() -> [BrowserExtensionWindow] {
+        var seen = Set<ObjectIdentifier>()
+        return controllers.compactMap { controller in
+            guard let window = extensionWindow(for: controller.window), seen.insert(ObjectIdentifier(window)).inserted else { return nil }
+            return window
+        }
+    }
+
+    @available(macOS 15.4, *)
+    func extensionWindowOpened(_ controller: BrowserWindowController) {
+        guard let window = extensionWindow(for: controller.window) else { return }
+        extensionRuntime?.didOpenWindow(window)
+        extensionRuntime?.didOpenTab(controller)
+    }
+
+    @available(macOS 15.4, *)
+    func extensionTabOpened(_ controller: BrowserWindowController) {
+        guard extensionWindow(for: controller.window) != nil else { return }
+        extensionRuntime?.didOpenTab(controller)
+    }
+
+    @available(macOS 15.4, *)
+    func extensionControllerBecameKey(_ controller: BrowserWindowController) {
+        guard let window = extensionWindow(for: controller.window) else { return }
+        let previous = activeExtensionTab
+        if previous !== controller {
+            extensionRuntime?.didActivateTab(controller, previousActiveTab: previous)
+            activeExtensionTab = controller
+        }
+        extensionRuntime?.didFocusWindow(window)
+    }
+
+    @available(macOS 15.4, *)
+    func extensionControllerWillClose(_ controller: BrowserWindowController) {
+        guard let window = extensionWindow(for: controller.window) else { return }
+        let closesWindow = controller.tabs.count == 1
+        extensionRuntime?.didCloseTab(controller, windowIsClosing: closesWindow)
+        if closesWindow {
+            extensionRuntime?.didCloseWindow(window)
+            extensionWindows.removeAll { $0 === window }
+        } else if window.anchor === controller.window,
+                  let survivor = controller.tabs.first(where: { $0 !== controller.window }) {
+            window.anchor = survivor
+        }
+        if activeExtensionTab === controller { activeExtensionTab = nil }
+    }
 
     func controllerClosed(_ controller: BrowserWindowController) {
         controllers.removeAll { $0 === controller }
@@ -539,11 +615,52 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         ManagerLauncher.openOrWakeManager(workspace: workspace)
     }
 
+    // MARK: - 网站登录
+
+    /// 管理器可以在浏览器打开期间修改或移除账号，不用启动时的旧引用填充。
+    func refreshAccounts() throws {
+        guard let saved = try workspace.profiles.record(id: profile.id) else { throw RepositoryError.notFound(profile.id) }
+        updateAccounts(saved.accounts)
+    }
+
+    func websiteLogins(for host: String) throws -> [ProfilePlatformAccount] {
+        try refreshAccounts()
+        return profile.accounts.filter { $0.matchesLoginHost(host) }
+    }
+
+    private func updateAccounts(_ accounts: [ProfilePlatformAccount]) {
+        guard profile.accounts != accounts else { return }
+        profile.accounts = accounts
+        startInfo?.profile.accounts = accounts
+    }
+
+    func saveWebsiteLogin(_ draft: ProfileAccountDraft, replacing original: ProfilePlatformAccount?, host: String) throws -> ProfilePlatformAccount {
+        let account = try draft.validated(original: original)
+        guard account.matchesLoginHost(host), !account.username.isEmpty, !draft.password.isEmpty else { throw ProfileAccountError.missingSecret }
+        var secrets: [UUID: String] = [:]
+        draft.addSecrets(to: &secrets)
+        let accounts = try workspace.profiles.mutate(id: profile.id, accountSecrets: secrets, credentials: loginCredentials) { latest in
+            if let original {
+                guard let index = latest.accounts.firstIndex(of: original), account.id == original.id else { throw ProfileQuickEditError.fieldChanged }
+                latest.accounts[index] = account
+            } else {
+                guard !latest.accounts.contains(where: { $0.matchesLoginHost(host) && $0.username == account.username }) else {
+                    throw WebsiteLoginError.duplicate
+                }
+                latest.accounts.append(account)
+            }
+            return latest.accounts
+        }
+        updateAccounts(accounts)
+        onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
+        return account
+    }
+
     // MARK: - ⌘D 启动页签写入与撤销
 
     /// 读取当前环境在磁盘上的最新启动页签；读取失败时回落到内存快照。
     func latestStartupTabs() -> [StartupTab] {
-        (try? workspace.profiles.record(id: profile.id))?.startupTabs ?? profile.startupTabs
+        ((try? workspace.profiles.record(id: profile.id)) ?? profile)[keyPath: startupTabsKey]
     }
 
     /// 在跨进程文件锁内原子添加或重新启用启动页签，同步会话首页状态并通知环境管理器实时刷新。
@@ -555,40 +672,42 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     ) throws -> StartupTabSaveResult {
         do {
             let result = try workspace.profiles.mutate(id: profile.id) { persisted -> StartupTabSaveResult in
+                var tabs = persisted[keyPath: startupTabsKey]
+                defer { persisted[keyPath: startupTabsKey] = tabs }
                 if let reenableTabID,
-                   let existingIndex = persisted.startupTabs.firstIndex(where: { $0.id == reenableTabID && !$0.isEnabled }) {
-                    var tab = persisted.startupTabs[existingIndex]
+                   let existingIndex = tabs.firstIndex(where: { $0.id == reenableTabID && !$0.isEnabled }) {
+                    var tab = tabs[existingIndex]
                     tab.isEnabled = true
                     if position == .home && existingIndex != 0 {
-                        persisted.startupTabs.remove(at: existingIndex)
-                        persisted.startupTabs.insert(tab, at: 0)
+                        tabs.remove(at: existingIndex)
+                        tabs.insert(tab, at: 0)
                     } else {
-                        persisted.startupTabs[existingIndex] = tab
+                        tabs[existingIndex] = tab
                     }
                     return StartupTabSaveResult(
                         undoToken: .reenabled(tabID: tab.id, previousIndex: existingIndex),
-                        totalCount: persisted.startupTabs.count,
+                        totalCount: tabs.count,
                         wasReenabled: true,
                         setAsHome: position == .home,
-                        updatedTabs: persisted.startupTabs
+                        updatedTabs: tabs
                     )
                 }
 
                 let newTab = StartupTab(url: url, isEnabled: true)
                 if position == .home {
-                    persisted.startupTabs.insert(newTab, at: 0)
+                    tabs.insert(newTab, at: 0)
                 } else {
-                    persisted.startupTabs.append(newTab)
+                    tabs.append(newTab)
                 }
                 return StartupTabSaveResult(
                     undoToken: .added(tabID: newTab.id),
-                    totalCount: persisted.startupTabs.count,
+                    totalCount: tabs.count,
                     wasReenabled: false,
                     setAsHome: position == .home,
-                    updatedTabs: persisted.startupTabs
+                    updatedTabs: tabs
                 )
             }
-            profile.startupTabs = result.updatedTabs
+            profile[keyPath: startupTabsKey] = result.updatedTabs
             onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
             return result
         } catch RepositoryError.notFound {
@@ -603,20 +722,22 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     func undoStartupTabChange(_ token: StartupTabUndoToken) throws -> [StartupTab] {
         do {
             let updatedTabs = try workspace.profiles.mutate(id: profile.id) { persisted -> [StartupTab] in
+                var tabs = persisted[keyPath: startupTabsKey]
+                defer { persisted[keyPath: startupTabsKey] = tabs }
                 switch token {
                 case .added(let tabID):
-                    persisted.startupTabs.removeAll { $0.id == tabID }
+                    tabs.removeAll { $0.id == tabID }
                 case .reenabled(let tabID, let previousIndex):
-                    if let currentIndex = persisted.startupTabs.firstIndex(where: { $0.id == tabID }) {
-                        var tab = persisted.startupTabs.remove(at: currentIndex)
+                    if let currentIndex = tabs.firstIndex(where: { $0.id == tabID }) {
+                        var tab = tabs.remove(at: currentIndex)
                         tab.isEnabled = false
-                        let targetIndex = min(max(0, previousIndex), persisted.startupTabs.count)
-                        persisted.startupTabs.insert(tab, at: targetIndex)
+                        let targetIndex = min(max(0, previousIndex), tabs.count)
+                        tabs.insert(tab, at: targetIndex)
                     }
                 }
-                return persisted.startupTabs
+                return tabs
             }
-            profile.startupTabs = updatedTabs
+            profile[keyPath: startupTabsKey] = updatedTabs
             onProfilesDidChange(ProfilesSyncNotification.workspaceScope(for: workspace.root))
             return updatedTabs
         } catch RepositoryError.notFound {
@@ -670,7 +791,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         didFinishLaunching = true
         guard let startup = pendingStartup else { return }
         pendingStartup = nil
-        importInitialCookiesThenStart(urls: startup.urls, background: startup.background)
+        importInitialCookiesThenStart(urls: startup.urls, background: startup.background, info: startup.info)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -714,6 +835,68 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 }
 
 extension BrowserSession: NSMenuItemValidation {}
+
+@available(macOS 15.4, *)
+extension BrowserSession: WKWebExtensionControllerDelegate {
+    func webExtensionController(_ controller: WKWebExtensionController, openWindowsFor context: WKWebExtensionContext) -> [any WKWebExtensionWindow] {
+        let windows = openExtensionWindows()
+        guard let key = NSApp.keyWindow, let focused = extensionWindow(for: key) else { return windows }
+        return [focused] + windows.filter { $0 !== focused }
+    }
+
+    func webExtensionController(_ controller: WKWebExtensionController, focusedWindowFor context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? {
+        guard let key = NSApp.keyWindow else { return nil }
+        return extensionWindow(for: key)
+    }
+}
+
+@MainActor
+private final class BrowserExtensionWindow: NSObject {
+    unowned let session: BrowserSession
+    weak var anchor: NSWindow?
+
+    init(session: BrowserSession, anchor: NSWindow) {
+        self.session = session
+        self.anchor = anchor
+    }
+
+    fileprivate func contains(_ window: NSWindow) -> Bool {
+        guard let anchor else { return false }
+        return (anchor.tabGroup?.windows ?? [anchor]).contains { $0 === window }
+    }
+
+    private var tabs: [BrowserWindowController] {
+        guard let anchor else { return [] }
+        let windows = anchor.tabGroup?.windows ?? [anchor]
+        return windows.compactMap { window in session.openControllers.first { $0.window === window } }
+    }
+
+}
+
+@available(macOS 15.4, *)
+extension BrowserExtensionWindow: WKWebExtensionWindow {
+    func tabs(for context: WKWebExtensionContext) -> [any WKWebExtensionTab] { tabs }
+
+    func activeTab(for context: WKWebExtensionContext) -> (any WKWebExtensionTab)? {
+        guard let anchor else { return nil }
+        let selected = anchor.tabGroup?.selectedWindow ?? anchor
+        return tabs.first { $0.window === selected }
+    }
+
+    func isPrivate(for context: WKWebExtensionContext) -> Bool { session.isPrivate }
+}
+
+@available(macOS 15.4, *)
+extension BrowserWindowController: WKWebExtensionTab {
+    func window(for context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? {
+        session.extensionWindow(for: window)
+    }
+
+    func webView(for context: WKWebExtensionContext) -> WKWebView? {
+        guard webView.configuration.webExtensionController === context.webExtensionController else { return nil }
+        return webView
+    }
+}
 
 enum StartupTabShortcutError: LocalizedError, Equatable {
     case profileNotFound

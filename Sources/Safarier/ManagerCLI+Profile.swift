@@ -160,7 +160,7 @@ extension ManagerCLI {
         if let raw = args.value("--notes") { profile.notes = raw }
 
         let hadProxy = profile.hasOutboundProxy
-        let hadPrivateCredentials = profile.privateProxy?.username != nil
+        let previousProxy = profile.privateProxy
         if args.value("--node") == "none", args.value("--sub") == nil, args.value("--proxy") == nil {
             // 只解绑订阅节点；独立代理（如果有）不动。
             profile.subscriptionID = nil
@@ -193,8 +193,8 @@ extension ManagerCLI {
         try validateFollowProxy(for: profile)
         if let raw = args.value("--device") { profile.deviceModel = try parseDevice(raw) }
         if let spi = try args.spi() { profile.spi = spi }
-        if hadPrivateCredentials, profile.privateProxy == nil {
-            try removingPrivatePassword(for: id, from: credentials) {
+        if let previousProxy, previousProxy.username != nil, profile.privateProxy == nil {
+            try removingPrivatePassword(key: previousProxy.credentialKey(for: id), from: credentials) {
                 try workspace.profiles.update(profile)
             }
         } else {
@@ -260,12 +260,12 @@ extension ManagerCLI {
         let existing = Set(try workspace.profiles.all().map(\.name))
         let name = args.value("--name") ?? Profile.duplicateName(for: source.name, existing: existing)
         let copy = source.duplicated(name: name)
-        if source.privateProxy?.username != nil {
-            let sourceKey = ProfileProxy.credentialKey(for: source.id)
+        if let proxy = source.privateProxy, proxy.username != nil {
+            let sourceKey = proxy.credentialKey(for: source.id)
             guard let password = try credentials.password(forKey: sourceKey), !password.isEmpty else {
                 throw CLIError(L10n.text("没有找到代理认证密码，请编辑代理并重新保存密码。"))
             }
-            let targetKey = ProfileProxy.credentialKey(for: copy.id)
+            let targetKey = proxy.credentialKey(for: copy.id)
             try credentials.setPassword(password, forKey: targetKey)
             do {
                 try workspace.profiles.insert(copy)
@@ -301,8 +301,8 @@ extension ManagerCLI {
                 try await DataStoreManager().removePersistentData(for: id)
             }
         }
-        if profile.privateProxy?.username != nil {
-            try removingPrivatePassword(for: id, from: credentials) {
+        if let proxy = profile.privateProxy, proxy.username != nil {
+            try removingPrivatePassword(key: proxy.credentialKey(for: id), from: credentials) {
                 try workspace.profiles.delete(id: id, credentials: credentials)
             }
         } else {
@@ -317,9 +317,8 @@ extension ManagerCLI {
         return 0
     }
 
-    private static func removingPrivatePassword(for id: UUID, from credentials: any CredentialStore,
+    private static func removingPrivatePassword(key: String, from credentials: any CredentialStore,
                                                 write: () throws -> Void) throws {
-        let key = ProfileProxy.credentialKey(for: id)
         guard let previous = try credentials.password(forKey: key) else {
             try write()
             return

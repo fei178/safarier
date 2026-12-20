@@ -1,4 +1,7 @@
 import AppKit
+import Combine
+import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 import SafarierCore
 import SafarierWebKit
@@ -21,12 +24,20 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     private let addressBar: AddressBar
     private let findBar = FindBar()
     private let startPage: StartPageView
+    private var profilePage: NSView?
     private let content = NSStackView()
     /// webView 的父视图；停靠的网页检查器也放在这里。
     let pageArea = NSView()
     private var observations: [NSKeyValueObservation] = []
     private var downloadsPopover: NSPopover?
     private var privacyReportPopover: NSPopover?
+    private(set) var loginPopover: NSPopover?
+    private var loginTask: Task<Void, Never>?
+    private var pendingAutoLogin = false
+    private let extensions: BrowserExtensions
+    private var extensionButtons: AnyCancellable?
+    private var extensionsPopover: NSPopover?
+    private var extensionPopup: NSPopover?
     /// 当前显示的是我们自己的出错页时，记下原本要打开的网址（重新载入时重试它）。
     private(set) var failedURL: URL?
     /// 主框架这次导航要去的网址（导航决策时记下，服务器重定向后更新，提交后清空）。
@@ -71,6 +82,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         static let forward = NSToolbarItem.Identifier("forward")
         static let privacyReport = NSToolbarItem.Identifier("privacyReport")
         static let address = NSToolbarItem.Identifier("address")
+        static let logins = NSToolbarItem.Identifier("logins")
+        static let extensions = NSToolbarItem.Identifier("extensions")
         static let share = NSToolbarItem.Identifier("share")
         static let downloads = NSToolbarItem.Identifier("downloads")
         static let newTab = NSToolbarItem.Identifier("newTab")
@@ -81,6 +94,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         self.session = session
         self.webView = webView
         self.isPopup = isPopup
+        // 同一环境的标签共享本次启动的扩展列表和重试状态。
+        extensions = session.openControllers.first?.extensions ?? BrowserExtensions(
+            runtime: session.extensionRuntime, runtimeDetail: session.report[.webExtensions].detail, workspace: session.workspace
+        )
         addressBar = AddressBar(isPrivate: session.isPrivate)
         startPage = StartPageView(profile: session.profile, accent: session.accent, details: session.startPageDetails)
         window = NSWindow(
@@ -113,6 +130,15 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         toolbar.allowsUserCustomization = false
         toolbar.centeredItemIdentifiers = [Item.address]
         window.toolbar = toolbar
+        // 站点权限与图标可见性无关。运行中只有卸载和替换会移除本次启动的包。
+        extensionButtons = extensions.$records.removeDuplicates().dropFirst().sink { [weak toolbar] records in
+            guard let toolbar else { return }
+            let remaining = Set(records.map(\.toolbarID))
+            for (index, item) in toolbar.items.enumerated().reversed()
+                where item.action == #selector(BrowserWindowController.showToolbarExtension(_:)) && !remaining.contains(item.itemIdentifier) {
+                toolbar.removeItem(at: index)
+            }
+        }
 
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -169,7 +195,17 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     private func observe() {
         observations = [
-            webView.observe(\.url, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
+            webView.observe(\.url, options: [.old, .new]) { [weak self] _, change in MainActor.assumeIsolated {
+                guard let self else { return }
+                // 同站分步登录可只切换路由，不触发下一次 didFinish。
+                if let previous = change.oldValue ?? nil, previous != self.webView.url,
+                   let host = self.loginHost, ProfilePlatformAccount.loginHost(previous) == host {
+                    self.loginTask?.cancel()
+                    self.loginPopover?.close()
+                    self.pendingAutoLogin = true
+                }
+                self.updateState()
+            } },
             webView.observe(\.title, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.titleChanged() } },
             webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
             webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, _ in MainActor.assumeIsolated { self?.updateState() } },
@@ -181,6 +217,28 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     /// 起始页是不是正显示着（测试和诊断用）。
     var isShowingStartPage: Bool { !startPage.isHidden }
+    var isShowingProfileInfo: Bool { profilePage?.isHidden == false }
+
+    /// 账号资料只存在于本地视图，不给网页、扩展或浏览历史提供可访问的地址。
+    func showProfileInfo(_ info: ProfileStartInfo) {
+        let page = NSHostingView(rootView: ProfileStartPage(info: info, credentials: session.loginCredentials, userAgent: WebViewSPI.userAgent(of: webView),
+            applicationName: webView.configuration.applicationNameForUserAgent) { [weak self] url in
+            guard let self else { return }
+            self.session.openTab(in: self, url: url)
+        })
+        page.sizingOptions = []
+        page.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView?.addSubview(page)
+        NSLayoutConstraint.activate([
+            page.leadingAnchor.constraint(equalTo: webView.leadingAnchor),
+            page.trailingAnchor.constraint(equalTo: webView.trailingAnchor),
+            page.topAnchor.constraint(equalTo: webView.topAnchor),
+            page.bottomAnchor.constraint(equalTo: webView.bottomAnchor),
+        ])
+        profilePage = page
+        wantsAddressFocus = false
+        updateState()
+    }
 
     /// 地址栏、标题、菜单用的当前网址：起始页（新标签或 ⇧⌘H）和历史记录视图时为 nil。
     var displayURL: URL? {
@@ -204,15 +262,28 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             showingHome = !isPopup && !inspectorDismissedStartPage && url.absoluteString == "about:blank"
         }
         let url = displayURL
-        startPage.isHidden = showingHistory || isPopup || inspectorDismissedStartPage || url != nil || (webView.isLoading && !showingHome)
+        if profilePage != nil, webView.isLoading || webView.url != nil {
+            profilePage?.removeFromSuperview()
+            profilePage = nil
+        }
+        profilePage?.isHidden = showingHistory
+        startPage.isHidden = profilePage != nil || showingHistory || isPopup || inspectorDismissedStartPage || url != nil || (webView.isLoading && !showingHome)
         addressBar.update(url: url, isLoading: webView.isLoading && !showingHome, progress: webView.estimatedProgress, secure: webView.hasOnlySecureContent)
         updateTitle()
+        autofillWhenReady()
     }
 
     /// 标签上显示网页标题；没有标题时显示域名，和 Safari 一样。
     private func updateTitle() {
+        if isShowingProfileInfo || isShowingStartPage || showingHistory {
+            if window.tab.accessoryView == nil { window.tab.accessoryView = ProfileBadge.icon(size: 18) }
+        } else if window.tab.accessoryView != nil {
+            window.tab.accessoryView = nil
+        }
         if showingHistory {
             window.title = L10n.text("历史记录")
+        } else if isShowingProfileInfo {
+            window.title = L10n.text("环境信息")
         } else if showingHome {
             window.title = L10n.text("起始页面")
         } else if let title = webView.title, !title.isEmpty {
@@ -403,52 +474,242 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
     }
 
-    @objc func loadExtension(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.title = L10n.text("加载扩展")
-        panel.message = L10n.text("选择包含 manifest.json 的扩展目录或 .appex 扩展包")
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .OK, let url = panel.url else { return }
+    // MARK: - 账号与密码
+
+    var loginHost: String? {
+        guard !isShowingProfileInfo, failedURL == nil, pendingNavigationURL == nil, !isLoadingErrorPage, !webView.isLoading,
+              webView.hasOnlySecureContent, let host = ProfilePlatformAccount.loginHost(displayURL),
+              host == ProfilePlatformAccount.loginHost(committedURL) else { return nil }
+        return host
+    }
+
+    private func updateLoginIndicator() {
+        guard let item = window.toolbar?.items.first(where: { $0.itemIdentifier == Item.logins }) else { return }
+        let hasLogin = loginHost.map { host in session.profile.accounts.contains { $0.matchesLoginHost(host) } } ?? false
+        item.image = NSImage(systemSymbolName: hasLogin ? "key.fill" : "key", accessibilityDescription: item.label)
+        item.toolTip = hasLogin ? L10n.text("自动填充账号与密码") + " (⇧⌘L)" : item.label
+    }
+
+    /// 每个登录步骤只尝试一次；后台标签等用户切过来再处理。
+    private func autofillWhenReady() {
+        guard pendingAutoLogin, window.isKeyWindow, let host = loginHost else { return }
+        pendingAutoLogin = false
+        guard !isPopup else { return }
+        loginTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let record = try self.session.workspace.importExtension(from: url)
-                try self.session.workspace.enableExtension(record.id, for: self.session.profile.id)
-                Task { @MainActor in
-                    if let runtime = self.session.extensionRuntime {
-                        await runtime.load(record)
-                        self.presentExtensionMessage(L10n.text("已加载扩展：%@", record.name))
-                    } else {
-                        self.presentExtensionMessage(L10n.text("已安装扩展：%@；当前 WebKit 不提供扩展运行时，重启环境后仍会保留。", record.name))
+                // 管理器可在环境启动后添加、补全账号。先读最新引用，再判断是否需要检查表单。
+                let accounts = try self.session.websiteLogins(for: host)
+                self.updateLoginIndicator()
+                guard !accounts.isEmpty else { return }
+                let form = WebsiteLoginForm(host: host)
+                // 异步渲染的表单可能晚于 didFinish，短暂等待，不给页面安装常驻监听器。
+                for delay in [0, 250, 750, 1500] {
+                    if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                    guard self.window.isKeyWindow, self.loginHost == host, self.loginPopover == nil,
+                          self.window.attachedSheet == nil, !(self.window.firstResponder is NSText) else { return }
+                    let hasLoginForm = try await form.isPresent(in: self.webView)
+                    if !hasLoginForm {
+                        guard accounts.contains(where: { $0.twoFactorReference != nil }),
+                              try await form.requestsVerificationCode(in: self.webView) else { continue }
                     }
+                    try Task.checkCancellation()
+                    guard self.window.isKeyWindow, self.loginHost == host, self.loginPopover == nil else { return }
+                    let logins = accounts.filter { !$0.username.isEmpty || $0.hasPassword }
+                    if !hasLoginForm { self.showWebsiteLogins(quickFill: false, verification: true) }
+                    else if logins.count > 1 { self.showWebsiteLogins(quickFill: false) }
+                    else if let account = logins.first {
+                        try await self.fillLogin(account, host: host, automatic: form)
+                    }
+                    return
                 }
+            } catch RepositoryError.notFound { return }
+            catch is SPICallFailure {
+                self.window.toolbar?.items.first { $0.itemIdentifier == Item.logins }?.toolTip = L10n.text("此系统不支持打开网页时自动填充，请点钥匙选择账号。")
             } catch {
-                self.presentExtensionMessage(L10n.text("扩展加载失败：%@", error.localizedDescription))
+                guard !Task.isCancelled, !(error is WebsiteLoginError) else { return }
+                self.presentStartupTabToast(message: DisplayText.describe(error), undoToken: nil, duration: 3)
             }
         }
     }
 
-    @objc func manageExtensions(_ sender: Any?) {
-        do {
-            let records = try session.workspace.extensionRecords()
-            let enabled = Set(try session.workspace.enabledExtensions(for: session.profile.id).map(\.id))
-            let text = records.isEmpty ? L10n.text("当前没有已安装扩展。") : records.map { record in
-                L10n.text("%@ %@ — %@", record.name, record.version, enabled.contains(record.id) ? L10n.text("已启用") : L10n.text("未启用"))
-            }.joined(separator: "\n")
-            presentExtensionMessage(text)
-        } catch {
-            presentExtensionMessage(L10n.text("无法读取扩展列表：%@", error.localizedDescription))
+    @objc func autofillLogin(_ sender: Any?) { showWebsiteLogins(quickFill: true) }
+    @objc private func showWebsiteLogins(_ sender: Any?) { showWebsiteLogins(quickFill: false) }
+
+    private func showWebsiteLogins(quickFill: Bool, verification: Bool = false) {
+        pendingAutoLogin = false
+        loginTask?.cancel()
+        if let loginPopover, loginPopover.isShown { loginPopover.close(); return }
+        guard let host = loginHost else {
+            presentStartupTabToast(message: L10n.text("请在加载完成的安全 HTTPS 网页上使用账号与密码。"), undoToken: nil, duration: 3)
+            return
+        }
+        let logins: [ProfilePlatformAccount]
+        do { logins = try session.websiteLogins(for: host).filter { !verification || $0.twoFactorReference != nil } }
+        catch { presentStartupTabToast(message: DisplayText.describe(error), undoToken: nil, duration: 3); return }
+        if verification && logins.isEmpty { return }
+        updateLoginIndicator()
+        if quickFill, logins.count == 1, let login = logins.first, !login.username.isEmpty {
+            startLoginFill(login, host: host)
+            return
+        }
+
+        let popover = NSPopover()
+        popover.animates = false
+        let view = WebsiteLoginsPopover(host: host, profileName: session.profile.name, logins: logins,
+                                        verification: verification, credentials: session.loginCredentials) { [weak self] login in
+            self?.startLoginFill(login, host: host)
+        } save: { [weak self] draft, original, fill in
+            guard let self, self.loginHost == host else { throw WebsiteLoginError.changed }
+            let saved = try self.session.saveWebsiteLogin(draft, replacing: original, host: host)
+            self.updateLoginIndicator()
+            self.presentStartupTabToast(message: L10n.text("已保存到当前环境的账号平台。"), undoToken: nil, duration: 2)
+            if fill { self.startLoginFill(saved, host: host) }
+            else { self.loginPopover?.close() }
+        }
+        let content = NSHostingController(rootView: view.onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak popover] size in
+            popover?.contentSize = size
+        })
+        popover.contentViewController = content
+        popover.contentSize = content.view.fittingSize
+        loginPopover = popover
+        NotificationCenter.default.addObserver(self, selector: #selector(loginPopoverClosed(_:)),
+                                               name: NSPopover.didCloseNotification, object: popover)
+        showToolbarPopover(popover, at: Item.logins)
+    }
+
+    @objc private func loginPopoverClosed(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: NSPopover.didCloseNotification, object: notification.object)
+        loginPopover = nil
+    }
+
+    private func startLoginFill(_ account: ProfilePlatformAccount, host: String) {
+        loginPopover?.close()
+        loginTask?.cancel()
+        loginTask = Task { [weak self] in
+            guard let self else { return }
+            do { try await self.fillLogin(account, host: host) }
+            catch {
+                if !Task.isCancelled { self.presentStartupTabToast(message: DisplayText.describe(error), undoToken: nil, duration: 3) }
+            }
         }
     }
 
-    private func presentExtensionMessage(_ text: String) {
-        let alert = NSAlert()
-        alert.messageText = L10n.text("Safarier 扩展")
-        alert.informativeText = text
-        alert.addButton(withTitle: L10n.text("好"))
-        alert.beginSheetModal(for: window)
+    func fillLogin(_ account: ProfilePlatformAccount, host: String, automatic: WebsiteLoginForm? = nil) async throws {
+        func verifyPage() throws {
+            try Task.checkCancellation()
+            guard window.isKeyWindow, window.attachedSheet == nil, loginHost == host else { throw WebsiteLoginError.changed }
+        }
+        func target() async throws -> BrowserWebView.LoginField {
+            let field: BrowserWebView.LoginField?
+            if let automatic { field = try await automatic.focusedField(in: webView) }
+            else { field = await webView.loginField(on: host) }
+            try verifyPage()
+            guard window.firstResponder === webView, let field else { throw WebsiteLoginError.focus }
+            return field
+        }
+
+        func insert(_ value: String, into field: BrowserWebView.LoginField) async throws {
+            webView.selectAll(nil)
+            // 手动选择可替换原值，自动填充不得覆盖已有输入。只判断选区长度，不读取内容。
+            if automatic != nil, try await !WebViewSPI.hasEmptySelection(in: webView) { throw WebsiteLoginError.focus }
+            guard try await target() == field else { throw WebsiteLoginError.focus }
+            webView.insertText(value)
+        }
+
+        try verifyPage()
+        guard try session.websiteLogins(for: host).contains(account) else { throw WebsiteLoginError.changed }
+        window.makeFirstResponder(webView)
+        // 登录框前或两个输入框之间可能夹着帮助链接、显示密码按钮。只跳过非输入控件。
+        func nextField() async throws -> BrowserWebView.LoginField {
+            for _ in 0..<6 {
+                webView.advanceLoginField()
+                let field = try await target()
+                if field != .navigation { return field }
+            }
+            throw WebsiteLoginError.focus
+        }
+        var field = try await target()
+        if field == .page || field == .navigation { field = try await nextField() }
+        if field == .username || field == .pair {
+            guard !account.username.isEmpty else { throw WebsiteLoginError.focus }
+            try await insert(account.username, into: field)
+            guard field == .pair, account.hasPassword else { return }
+            field = try await target()
+            if field == .pair || field == .navigation { field = try await nextField() }
+        }
+        guard field == .password else { throw WebsiteLoginError.focus }
+        let password = try await account.resolvedPassword(in: session.loginCredentials)
+        // 钥匙串返回时可能已经切换标签、修改账号或跳转。仅向仍聚焦的登录密码框输入。
+        try verifyPage()
+        guard try session.websiteLogins(for: host).contains(account), try await target() == .password else { throw WebsiteLoginError.changed }
+        try await insert(password, into: .password)
     }
+
+    @objc func showExtensions(_ sender: Any?) {
+        if let popover = extensionsPopover, popover.isShown {
+            popover.close()
+            return
+        }
+        extensionPopup?.close()
+        extensions.refresh()
+        presentExtensionList()
+    }
+
+    private func presentExtensionList() {
+        let popover = NSPopover()
+        let view = ExtensionsPopover(
+            model: extensions, profileName: session.profile.name,
+            openManager: { [weak self] in
+                self?.extensionsPopover?.close()
+                self?.session.openManager(nil)
+            },
+            open: { [weak self] record in self?.openExtension(record) }
+        )
+        // 错误说明在弹出后还会改变高度，不能固定在初次打开的尺寸。
+        let content = NSHostingController(rootView: view.onGeometryChange(for: CGSize.self, of: { $0.size }) { [weak popover] size in
+            popover?.contentSize = size
+        })
+        popover.contentViewController = content
+        popover.contentSize = content.view.fittingSize
+        extensionsPopover = popover
+        showToolbarPopover(popover, at: Item.extensions)
+    }
+
+    @objc private func showToolbarExtension(_ sender: NSToolbarItem) {
+        guard let record = extensions.records.first(where: { $0.toolbarID == sender.itemIdentifier }) else { return }
+        extensionPopup?.close()
+        openExtension(record, from: sender)
+    }
+
+    private func openExtension(_ record: SafarierExtensionRecord, from item: NSToolbarItem? = nil) {
+        guard extensionPopup == nil else { return }
+        guard let popup = extensions.popup(for: record) else {
+            if item != nil, extensionsPopover?.isShown != true { presentExtensionList() }
+            return
+        }
+        extensionsPopover?.close()
+        extensionPopup = popup
+        // 保留 WebKit 的代理；等原生弹窗真正关闭后再释放它。
+        NotificationCenter.default.addObserver(self, selector: #selector(extensionPopupClosed(_:)),
+                                               name: NSPopover.didCloseNotification, object: popup)
+        showToolbarPopover(popup, at: item?.itemIdentifier ?? Item.extensions)
+    }
+
+    @objc private func extensionPopupClosed(_ notification: Notification) {
+        NotificationCenter.default.removeObserver(self, name: NSPopover.didCloseNotification, object: notification.object)
+        extensionPopup = nil
+    }
+
+    private func showToolbarPopover(_ popover: NSPopover, at identifier: NSToolbarItem.Identifier) {
+        popover.behavior = .transient
+        if let item = window.toolbar?.items.first(where: { $0.itemIdentifier == identifier }), item.isVisible {
+            popover.show(relativeTo: item)
+        } else {
+            popover.show(relativeTo: addressBar.bounds, of: addressBar, preferredEdge: .minY)
+        }
+    }
+
     @objc func showFind(_ sender: Any?) {
         findBar.isHidden = false
         window.makeFirstResponder(findBar.searchField)
@@ -626,7 +887,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     /// ⇧⌘H：打开环境的起始网址；没设时回到起始页。
     @objc func goHome(_ sender: Any?) {
         hideHistory()
-        if let start = session.profile.startURL {
+        if let start = session.homeURL {
             open(start)
         } else {
             failedURL = nil
@@ -872,8 +1133,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
              #selector(exportPDF(_:)), #selector(copyPageURL(_:)), #selector(showPageSource(_:)), #selector(useSelectionForFind(_:)),
              #selector(showFind(_:)), #selector(findNextMatch(_:)), #selector(findPreviousMatch(_:)), #selector(duplicateTab(_:)):
             return displayURL != nil
-        case #selector(goHome(_:)): return displayURL != nil || session.profile.startURL != nil
+        case #selector(goHome(_:)): return displayURL != nil || session.homeURL != nil
         case #selector(addStartupTab(_:)): return window.attachedSheet == nil && addStartupTabSheet == nil
+        case #selector(autofillLogin(_:)): return window.attachedSheet == nil && loginHost != nil
+        case #selector(showExtensions(_:)): return window.attachedSheet == nil
         case #selector(closeOtherTabs(_:)): return tabs.count > 1
         case #selector(reopenClosedTab(_:)): return !session.closedTabURLs.isEmpty
         case #selector(selectTabByNumber(_:)): return Self.tab(number: item.tag, in: tabs) != nil
@@ -897,9 +1160,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func validateToolbarItem(_ item: NSToolbarItem) -> Bool {
+        if item.action == #selector(showToolbarExtension(_:)) { return window.attachedSheet == nil }
         switch item.itemIdentifier {
         case Item.back: return webView.canGoBack
         case Item.forward: return webView.canGoForward
+        case Item.extensions, Item.logins: return window.attachedSheet == nil
         default: return true
         }
     }
@@ -907,7 +1172,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     // MARK: - NSToolbarDelegate
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Item.profile, Item.back, Item.forward, .flexibleSpace, Item.privacyReport, Item.address, .flexibleSpace, Item.share, Item.newTab, Item.tabOverview]
+        [Item.profile, Item.back, Item.forward, .flexibleSpace, Item.privacyReport, Item.address, Item.logins]
+            + extensions.records.map(\.toolbarID) + [Item.extensions, .flexibleSpace, Item.share, Item.newTab, Item.tabOverview]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -936,6 +1202,12 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             item.label = L10n.text("地址")
             item.visibilityPriority = .high
             return item
+        case Item.logins:
+            return button(identifier, symbol: "key", label: L10n.text("账号与密码"), action: #selector(showWebsiteLogins(_:)))
+        case Item.extensions:
+            let item = button(identifier, symbol: "puzzlepiece.extension", label: L10n.text("扩展"), action: #selector(showExtensions(_:)))
+            item.visibilityPriority = .high
+            return item
         case Item.share:
             let item = NSSharingServicePickerToolbarItem(itemIdentifier: identifier)
             item.delegate = self
@@ -949,7 +1221,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         case Item.tabOverview:
             return button(identifier, symbol: "square.on.square", label: L10n.text("显示所有标签页"), action: #selector(showTabOverview(_:)))
         default:
-            return nil
+            guard let record = extensions.records.first(where: { $0.toolbarID == identifier }) else { return nil }
+            let item = button(identifier, symbol: "puzzlepiece.extension.fill", label: record.name, action: #selector(showToolbarExtension(_:)))
+            if let icon = extensions.toolbarIcon(for: record, in: session.workspace) { item.image = icon }
+            item.visibilityPriority = .low
+            return item
         }
     }
 
@@ -971,7 +1247,13 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     // MARK: - NSWindowDelegate
 
     func windowDidBecomeKey(_ notification: Notification) {
+        if #available(macOS 15.4, *) { session.extensionControllerBecameKey(self) }
+        if isShowingProfileInfo {
+            do { try session.refreshAccounts() }
+            catch { presentStartupTabToast(message: DisplayText.describe(error), undoToken: nil, duration: 3) }
+        }
         focusAddressIfWanted()
+        autofillWhenReady()
     }
 
     /// 只有空白的新标签 / 新窗口才把焦点放进地址栏；网页打开的视图、已经开始载入的标签不抢焦点。
@@ -1018,6 +1300,10 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        loginTask?.cancel()
+        loginPopover?.close()
+        extensionsPopover?.close()
+        extensionPopup?.close()
         addStartupTabSheet?.dismiss(result: nil)
         addStartupTabSheet = nil
         dismissStartupTabToast()
@@ -1026,6 +1312,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        if #available(macOS 15.4, *) { session.extensionControllerWillClose(self) }
         session.controllerClosed(self)
     }
 
@@ -1245,6 +1532,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        pendingAutoLogin = false
+        loginTask?.cancel()
+        loginPopover?.close()
         navigationDiagnostics.lastMainFrameStatusCode = nil
         navigationDiagnostics.redirectCount = 0
     }
@@ -1265,6 +1555,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pendingNavigationURL = nil
+        updateLoginIndicator()
+        pendingAutoLogin = true
+        autofillWhenReady()
         // 出错页不记（failedURL 指着它）；起始页、about: 等由历史记录自己过滤掉。
         if failedURL == nil, let url = webView.url { session.history.recordVisit(url, title: webView.title) }
     }
@@ -1463,27 +1756,35 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 }
 
-/// 工具栏左侧的环境标识：彩色首字母 + 环境名；无痕环境像 Safari 一样标「私密浏览」。
+/// 工具栏与内置标签共用应用图标，保留环境色、环境名与私密浏览标记。
 @MainActor
 final class ProfileBadge: NSView {
     /// 圆形色块，左右留出边距：新版工具栏把左侧几项包在一个两端是半圆的胶囊里，方块或贴边会顶出圆弧。
-    static let dotDiameter: CGFloat = 18
+    static let dotDiameter: CGFloat = 22
     static let leadingInset: CGFloat = 8
     static let trailingInset: CGFloat = 6
 
     let dot = NSView()
 
+    static func icon(size: CGFloat) -> NSImageView {
+        let view = NSImageView(image: NSImage(named: "AppIcon") ?? NSApp.applicationIconImage)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.setAccessibilityLabel(L10n.applicationName)
+        NSLayoutConstraint.activate([
+            view.widthAnchor.constraint(equalToConstant: size),
+            view.heightAnchor.constraint(equalToConstant: size),
+        ])
+        return view
+    }
+
     init(profile: Profile, accent: NSColor, isPrivate: Bool) {
         super.init(frame: .zero)
-        let letter = NSTextField(labelWithString: profile.name.first.map { String($0).uppercased() } ?? "?")
-        letter.font = .systemFont(ofSize: 10, weight: .bold)
-        letter.textColor = .white
-        letter.alignment = .center
+        let icon = Self.icon(size: Self.dotDiameter)
         dot.wantsLayer = true
-        dot.layer?.backgroundColor = accent.cgColor
+        dot.layer?.backgroundColor = accent.withAlphaComponent(0.18).cgColor
         dot.layer?.cornerRadius = Self.dotDiameter / 2
-        letter.translatesAutoresizingMaskIntoConstraints = false
-        dot.addSubview(letter)
+        dot.addSubview(icon)
         let name = NSTextField(labelWithString: isPrivate ? L10n.text("%@ · 私密浏览", profile.name) : profile.name)
         name.font = .systemFont(ofSize: 12, weight: .medium)
         name.textColor = .secondaryLabelColor
@@ -1495,8 +1796,8 @@ final class ProfileBadge: NSView {
         NSLayoutConstraint.activate([
             dot.widthAnchor.constraint(equalToConstant: Self.dotDiameter),
             dot.heightAnchor.constraint(equalToConstant: Self.dotDiameter),
-            letter.centerXAnchor.constraint(equalTo: dot.centerXAnchor),
-            letter.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
+            icon.centerXAnchor.constraint(equalTo: dot.centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: dot.centerYAnchor),
             name.widthAnchor.constraint(lessThanOrEqualToConstant: 160),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leadingInset),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.trailingInset),

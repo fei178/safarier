@@ -23,7 +23,7 @@ enum ManagerCLI {
       safarier sub nodes SUBSCRIPTION_ID
       safarier device list
       safarier ext list
-      safarier ext add PATH [--profile PROFILE_ID]
+      safarier ext add PATH
       safarier ext remove NAME
       safarier launch PROFILE_ID [--url URL] [--spi LIST] [--background]
       safarier probe PROFILE_ID [--url URL] [--spi LIST]
@@ -34,8 +34,8 @@ enum ManagerCLI {
            其它值是语言标签（逗号分隔）或时区标识。未自定义语言时优先匹配生效时区，无地区时区时跟随系统。
     --device：模拟机型（见 device list），决定浏览窗口的默认视口尺寸、比例和屏幕色域 / HDR。
     --spi：系统 WebKit 原生隐私能力。afp=高级隐私保护（反指纹），tz=引擎层时区同步，webrtc=关闭 WebRTC，
-           safari=打开 Safari 专有接口（ApplePaySession、PushManager、navigator.mediaDevices），并像 Safari 一样关闭用户安装字体，
-           webgpu=打开 WebGPU（真 Safari 在 macOS 15 上没有，打开后和真 Safari 不一致），
+           safari=打开起源浏览器接口（ApplePaySession、PushManager、navigator.mediaDevices），并关闭用户安装字体，
+           webgpu=打开 WebGPU（macOS 15 上默认关闭），
            fontlist=按环境语言过滤内置与下载的中日韩专用字体（如英文环境隐藏宋体、冬青黑体、苹方），保留通用字体回退。
            新建环境默认 default（afp,tz,safari,fontlist）；all 是全部六项。launch/probe 上的 --spi 只覆盖这一次运行。
     sub add --url：订阅网址（http / https / file），或直接给节点链接（ss:// ss2022:// vless:// vmess:// trojan:// anytls:// socks://，
@@ -312,24 +312,18 @@ enum ManagerCLI {
     private static func listExtensions(_ workspace: SafarierWorkspace) throws -> Int32 {
         let records = try workspace.extensionRecords()
         guard !records.isEmpty else { print(L10n.text("（空）")); return 0 }
-        printTable(["ID", "NAME", "VERSION", "MANIFEST", "PROFILES"], records.map {
-            [$0.id.uuidString, $0.name, $0.version, String($0.manifestVersion), String($0.enabledProfileIDs.count)]
+        printTable(["ID", "NAME", "VERSION", "MANIFEST", "ENABLED"], records.map {
+            [$0.id.uuidString, $0.name, $0.version, String($0.manifestVersion), String($0.isEnabled)]
         })
         return 0
     }
 
     private static func addExtension(_ workspace: SafarierWorkspace, _ args: ParsedArguments) throws -> Int32 {
         let path = try args.positional(0, name: "PATH")
-        let record = try workspace.importExtension(from: URL(fileURLWithPath: path))
-        if let rawProfile = args.value("--profile") {
-            guard let profileID = UUID(uuidString: rawProfile) else {
-                throw CLIError(L10n.text("--profile 不是合法 UUID：%@", rawProfile))
-            }
-            guard try workspace.profiles.record(id: profileID) != nil else {
-                throw CLIError(L10n.text("找不到 profile %@", rawProfile))
-            }
-            try workspace.enableExtension(record.id, for: profileID)
+        guard args.value("--profile") == nil else {
+            throw CLIError(L10n.text("扩展不再按环境启用。请移除 --profile，导入后在「扩展管理」中全局开启。"))
         }
+        let record = try workspace.importExtension(from: URL(fileURLWithPath: path))
         print(L10n.text("已安装扩展 %@ %@（%@）", record.name, record.version, record.id.uuidString))
         return 0
     }
@@ -338,6 +332,7 @@ enum ManagerCLI {
         let name = try args.positional(0, name: "NAME")
         let record = try workspace.removeExtension(name: name)
         print(L10n.text("已删除扩展 %@", record.name))
+        try workspace.cleanUpUnusedExtensionPackages()
         return 0
     }
 

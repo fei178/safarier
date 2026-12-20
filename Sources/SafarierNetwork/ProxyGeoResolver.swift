@@ -19,13 +19,16 @@ public struct ProxyGeoResult: Equatable, Sendable {
     public let timeZoneIdentifier: String
     public let source: Source
     public let exitIP: String?
+    public let locality: String?
 
-    public init(countryCode: String, languages: [String], timeZoneIdentifier: String, source: Source, exitIP: String? = nil) {
+    public init(countryCode: String, languages: [String], timeZoneIdentifier: String, source: Source, exitIP: String? = nil,
+                locality: String? = nil) {
         self.countryCode = countryCode
         self.languages = languages
         self.timeZoneIdentifier = timeZoneIdentifier
         self.source = source
         self.exitIP = exitIP.flatMap { ProxyStringParser.isIPAddress($0) ? $0 : nil }
+        self.locality = locality
     }
 
     /// 语言跟随代理时 Runner 要带着新的 `-AppleLanguages` 重新启动自己；解析结果经环境变量带过去，
@@ -45,6 +48,7 @@ public struct ProxyGeoResult: Equatable, Sendable {
             Self.timeZoneKey: timeZoneIdentifier, Self.sourceKey: sourceValue,
         ]
         environment["SAFARIER_GEO_EXIT_IP"] = exitIP
+        environment["SAFARIER_GEO_LOCALITY"] = locality
         return environment
     }
 
@@ -56,7 +60,8 @@ public struct ProxyGeoResult: Equatable, Sendable {
         else { return nil }
         let raw = environment[Self.sourceKey] ?? ""
         let source: Source = raw.hasPrefix("lookup:") ? .lookup(String(raw.dropFirst(7))) : .nameHint
-        self.init(countryCode: country, languages: languages, timeZoneIdentifier: timeZone, source: source, exitIP: environment["SAFARIER_GEO_EXIT_IP"])
+        self.init(countryCode: country, languages: languages, timeZoneIdentifier: timeZone, source: source,
+                  exitIP: environment["SAFARIER_GEO_EXIT_IP"], locality: environment["SAFARIER_GEO_LOCALITY"])
     }
 }
 
@@ -88,7 +93,8 @@ public enum ProxyGeoResolver {
             for endpoint in endpoints {
                 guard let body = fetch(endpoint.url, proxy, password, timeout),
                       let parsed = parseObservation(body, kind: endpoint.kind),
-                      let result = result(country: parsed.country, timeZone: parsed.timeZone, source: .lookup(endpoint.url), exitIP: parsed.exitIP)
+                      let result = result(country: parsed.country, timeZone: parsed.timeZone, source: .lookup(endpoint.url),
+                                          exitIP: parsed.exitIP, locality: parsed.locality)
                 else { continue }
                 return result
             }
@@ -101,14 +107,15 @@ public enum ProxyGeoResolver {
         return nil
     }
 
-    static func result(country: String, timeZone: String?, source: ProxyGeoResult.Source, exitIP: String? = nil) -> ProxyGeoResult? {
+    static func result(country: String, timeZone: String?, source: ProxyGeoResult.Source, exitIP: String? = nil,
+                       locality: String? = nil) -> ProxyGeoResult? {
         let validTimeZone = timeZone.flatMap { TimeZone(identifier: $0) != nil ? $0 : nil }
         guard let locale = CountryLocaleTable.locale(for: country, fallbackTimeZone: validTimeZone) else { return nil }
         return ProxyGeoResult(
             countryCode: country.uppercased(),
             languages: locale.languages,
             timeZoneIdentifier: validTimeZone ?? locale.timeZoneIdentifier,
-            source: source, exitIP: exitIP
+            source: source, exitIP: exitIP, locality: locality
         )
     }
 
@@ -117,19 +124,18 @@ public enum ProxyGeoResolver {
         parseObservation(body, kind: kind).map { ($0.country, $0.timeZone) }
     }
 
-    static func parseObservation(_ body: String, kind: EndpointKind) -> (country: String, timeZone: String?, exitIP: String?)? {
+    static func parseObservation(_ body: String, kind: EndpointKind) -> (country: String, timeZone: String?, exitIP: String?, locality: String?)? {
         switch kind {
-        case .ipwhois:
-            guard let json = jsonObject(body), (json["success"] as? Bool) != false,
+        case .ipwhois, .ipsb:
+            guard let json = jsonObject(body), kind != .ipwhois || (json["success"] as? Bool) != false,
                   let country = json["country_code"] as? String, country.count == 2 else { return nil }
-            return (country.uppercased(), (json["timezone"] as? [String: Any])?["id"] as? String, json["ip"] as? String)
-        case .ipsb:
-            guard let json = jsonObject(body), let country = json["country_code"] as? String, country.count == 2 else { return nil }
-            return (country.uppercased(), json["timezone"] as? String, json["ip"] as? String)
+            let zone = kind == .ipwhois ? (json["timezone"] as? [String: Any])?["id"] as? String : json["timezone"] as? String
+            let places = ["region", "city"].compactMap { json[$0] as? String }.filter { !$0.isEmpty }
+            return (country.uppercased(), zone, json["ip"] as? String, places.isEmpty ? nil : places.joined(separator: " / "))
         case .cloudflareTrace:
             for line in body.split(whereSeparator: \.isNewline) where line.hasPrefix("loc=") {
                 let country = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
-                if country.count == 2, country != "XX", country != "T1" { return (country.uppercased(), nil, ProxyConnectionTester.traceIP(in: body)) }
+                if country.count == 2, country != "XX", country != "T1" { return (country.uppercased(), nil, ProxyConnectionTester.traceIP(in: body), nil) }
             }
             return nil
         }

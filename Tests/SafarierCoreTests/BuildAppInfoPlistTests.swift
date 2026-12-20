@@ -1,4 +1,5 @@
 import XCTest
+import SafarierCore
 
 /// `scripts/build-app.sh` 生成的 Info.plist：允许系统框架按进程语言本地化，并声明和 Safari.app 一样的语言。
 /// 只写开发区域 zh-Hans 时 CFBundle 把 App 锁成简体中文，WebKit 跟着走，英文 / 繁体环境的网页也会读到
@@ -46,6 +47,16 @@ final class BuildAppInfoPlistTests: XCTestCase {
         XCTAssertEqual(info["CFBundleVersion"] as? String, "42")
         XCTAssertEqual(info["CFBundleIdentifier"] as? String, "sh.safarier.app")
         XCTAssertEqual(info["CFBundleExecutable"] as? String, "Safarier")
+    }
+
+    func testDisplayNameAndIconKeepExistingAppIdentity() throws {
+        let info = try generatedInfoPlist()
+        XCTAssertEqual(L10n.applicationName, "起源浏览器")
+        XCTAssertEqual(info["CFBundleName"] as? String, L10n.applicationName)
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, L10n.applicationName)
+        XCTAssertEqual(info["CFBundleIconFile"] as? String, "AppIcon")
+        XCTAssertEqual(info["CFBundleIdentifier"] as? String, DownloadQuarantine.defaultBundleIdentifier)
+        XCTAssertEqual(DownloadQuarantine.defaultAgentName, L10n.applicationName)
     }
 
     /// 本机装着 Safari 时，它带的每一种语言（Resources 下的 .lproj，Base 除外）都要在声明里。

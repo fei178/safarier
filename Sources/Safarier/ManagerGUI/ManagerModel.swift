@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import SafarierCore
 import SafarierNetwork
+import SafarierObjCSupport
 import SafarierWebKit
 
 enum ProfileQuickField: Hashable, Identifiable {
@@ -66,6 +67,7 @@ final class ManagerModel: ObservableObject {
         case bulkProfiles
         case proxies
         case subscriptions
+        case extensions
         case profile(UUID)
         case subscription(UUID)
         case proxy(UUID)
@@ -77,6 +79,7 @@ final class ManagerModel: ObservableObject {
         case newProxy
         case editProxy(ProxySettings)
         case importCookies(Profile)
+        case installExtension(ExtensionPackage)
 
         var id: String {
             switch self {
@@ -85,6 +88,7 @@ final class ManagerModel: ObservableObject {
             case .newProxy: return "new-proxy"
             case .editProxy(let proxy): return "edit-proxy-\(proxy.id.uuidString)"
             case .importCookies(let profile): return "import-cookies-\(profile.id.uuidString)"
+            case .installExtension: return "install-extension"
             }
         }
     }
@@ -94,6 +98,7 @@ final class ManagerModel: ObservableObject {
         case purgeProfile(Profile)
         case deleteSubscription(Subscription)
         case deleteProxy(ProxySettings)
+        case deleteExtension(SafarierExtensionRecord)
     }
 
     struct Message: Identifiable {
@@ -118,7 +123,10 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var lastIPs: [String: String] = [:]
     @Published private(set) var profileNumbers = ProfileNumbers()
     @Published private(set) var proxies: [ProxySettings] = []
+    @Published private(set) var proxyCredentialRevision = 0
     @Published private(set) var subscriptions: [Subscription] = []
+    @Published private(set) var extensions: [SafarierExtensionRecord] = []
+    @Published private(set) var processingExtension = false
     @Published private(set) var running: Set<UUID> = []
     @Published private(set) var starting: Set<UUID> = []
     /// 正在拉取的订阅。
@@ -154,6 +162,7 @@ final class ManagerModel: ObservableObject {
     }
 
     private var orphanCleanupTask: Task<Void, Never>?
+    private var accountPasswordMigrationTask: Task<Void, Never>?
     private var monitor: Timer?
     private var activationObserver: NSObjectProtocol?
     private var profilesSyncObserver: NSObjectProtocol?
@@ -178,6 +187,7 @@ final class ManagerModel: ObservableObject {
 
     deinit {
         orphanCleanupTask?.cancel()
+        accountPasswordMigrationTask?.cancel()
         for task in proxyTestTasks.values { task.cancel() }
         for task in nodeTestTasks.values { task.cancel() }
         monitor?.invalidate()
@@ -209,6 +219,7 @@ final class ManagerModel: ObservableObject {
                 profileList.checked.formIntersection(ids)
                 runnerFailures = runnerFailures.filter { ids.contains($0.key) }
             }
+            scheduleAccountPasswordMigration(in: profiles)
             if catalog != organization {
                 organization = catalog
                 if case .group(let id) = profileList.groupFilter, !catalog.groups.contains(where: { $0.id == id }) {
@@ -242,6 +253,7 @@ final class ManagerModel: ObservableObject {
             report(L10n.text("读取数据失败"), error)
         }
         refreshRunningState()
+        if selection == .extensions { reloadExtensions() }
         switch selection {
         case .profile(let id) where profile(id) == nil: selection = nil
         case .subscription(let id) where subscription(id) == nil: selection = nil
@@ -264,6 +276,7 @@ final class ManagerModel: ObservableObject {
             MainActor.assumeIsolated { self?.reload() }
         }
         startObservingProfilesSync()
+        cleanUpExtensionPackages()
     }
 
     /// 监听同工作目录的跨进程环境配置变更通知（例如浏览器按 ⌘D 新增/撤销启动页签后即时刷新）。
@@ -348,8 +361,8 @@ final class ManagerModel: ObservableObject {
             let records = try workspace.proxies.all()
             guard let current = records.first(where: { $0.id == proxy.id }) else { throw RepositoryError.notFound(proxy.id) }
             let chain = try ProxyChainBuilder.resolve(current, in: workspace, credentials: credentials)
-            let password = current.username?.isEmpty == false ? try credentials.password(forKey: current.credentialKey) : nil
-            if current.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
+            let password = chain == nil && current.username?.isEmpty == false ? try credentials.password(forKey: current.credentialKey) : nil
+            if chain == nil, current.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
             let tester = proxyTester
             proxyTests[current.id] = .running
             proxyTestTasks[current.id] = Task { @MainActor [weak self] in
@@ -497,16 +510,26 @@ final class ManagerModel: ObservableObject {
         proxy.username = proxy.username?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !proxy.name.isEmpty else { throw ProxyManagementError.emptyName }
         if proxy.username?.isEmpty == true { throw ProxyManagementError.emptyUsername }
-        try workspace.validateProxyChain(proxy)
+        let records = try workspace.proxies.all()
+        _ = try workspace.validateProxyChain(proxy, among: records)
+        let saved = isNew ? nil : records.first { $0.id == proxy.id }
+        proxy.passwordRevision = saved?.passwordRevision
         if case .custom(let json) = proxy.upstream {
             proxy.upstream = .custom(try CustomOutbound.encoded(CustomOutbound.parse(json)))
         }
-        let previous = try credentials.password(forKey: proxy.credentialKey)
-        let next = proxy.username == nil ? nil : password ?? previous
-        if proxy.username != nil, next?.isEmpty != false { throw ProxyManagementError.missingPassword }
-        try withProxyPassword(next, previous: previous, key: proxy.credentialKey) {
-            if isNew { try workspace.insertProxy(proxy) }
-            else { try workspace.updateProxy(proxy) }
+        if proxy.username != nil && password == nil {
+            guard saved?.username != nil else { throw ProxyManagementError.missingPassword }
+            try workspace.updateProxy(proxy)
+        } else {
+            let next = proxy.username == nil ? nil : password
+            if next?.isEmpty == true { throw ProxyManagementError.missingPassword }
+            let previous = try proxyPasswordBeforeEdit(for: proxy.credentialKey, replacement: next) {
+                proxy.passwordRevision = UUID()
+            }
+            try withProxyPassword(next, previous: previous, key: proxy.credentialKey) {
+                if isNew { try workspace.insertProxy(proxy) }
+                else { try workspace.updateProxy(proxy) }
+            }
         }
         cancelProxyTest(proxy.id)
         // 只改密码时记录不变，reload 看不出来；以它为前置的出口要在这里取消。
@@ -536,7 +559,7 @@ final class ManagerModel: ObservableObject {
         var password = password
         if proxy.username != nil, password == nil, let profileID,
            try workspace.profiles.record(id: profileID)?.privateProxy == proxy {
-            password = try credentials.password(forKey: ProfileProxy.credentialKey(for: profileID))
+            password = try credentials.password(forKey: proxy.credentialKey(for: profileID))
         }
         if proxy.username != nil, password?.isEmpty != false { throw ProxyManagementError.missingPassword }
         return try await ProxyConnectionTester.check(proxy: settings, password: proxy.username == nil ? nil : password,
@@ -561,6 +584,31 @@ final class ManagerModel: ObservableObject {
         reload()
     }
 
+    /// 未改动的私有代理直接保留原凭据，保存备注或切换查询渠道不依赖密码能否读出。
+    private func withPrivateProxyPassword(_ password: String?, for id: UUID, from original: ProfileProxy?,
+                                          to updated: ProfileProxy?, write: (ProfileProxy?) throws -> Void) throws {
+        if original == updated && password == nil { return try write(updated) }
+        let next = updated?.username == nil ? nil : password
+        if updated?.username != nil, next?.isEmpty != false { throw ProxyManagementError.missingPassword }
+        guard let source = original ?? updated else { return try write(updated) }
+        var proxy = updated
+        proxy?.passwordRevision = source.passwordRevision
+        let key = source.credentialKey(for: id)
+        let previous = try proxyPasswordBeforeEdit(for: key, replacement: next) {
+            proxy?.passwordRevision = UUID()
+        }
+        try withProxyPassword(next, previous: previous, key: proxy?.credentialKey(for: id) ?? key) { try write(proxy) }
+    }
+
+    /// 换签后旧项可能只允许旧版本读取。用户明确填写新密码时改用新钥匙串项，旧项保持原样。
+    private func proxyPasswordBeforeEdit(for key: String, replacement: String?, renew: () -> Void) throws -> String? {
+        do { return try credentials.password(forKey: key) }
+        catch let error as CredentialStoreError where error.accessDenied && replacement?.isEmpty == false {
+            renew()
+            return nil
+        }
+    }
+
     /// 元数据保存失败时恢复原凭据，不能留下“旧配置 + 新密码”。
     private func withProxyPassword(_ password: String?, previous: String?, key: String, write: () throws -> Void) throws {
         func set(_ value: String?) throws {
@@ -578,6 +626,7 @@ final class ManagerModel: ObservableObject {
             }
             throw writeError
         }
+        if password != previous { proxyCredentialRevision += 1 }
     }
 
     var selectedProfile: Profile? {
@@ -626,6 +675,13 @@ final class ManagerModel: ObservableObject {
         }
         reload()
         profileListRevealID = profile.id
+    }
+
+    func startNewProfile() {
+        let currentModel = newProfileEditor.values.deviceModel
+        let candidates = MacDeviceModel.presets.filter { $0.id != currentModel }
+        newProfileEditor.values.deviceModel = (candidates.randomElement() ?? MacDeviceModel.randomPreset()).id
+        selection = .newProfile
     }
 
     func finishNewProfile() {
@@ -716,7 +772,9 @@ final class ManagerModel: ObservableObject {
             }
         }
         do {
-            try workspace.launch(profile, launcher: RunnerLauncher(spawner: spawner, logDirectory: workspace.logsDirectory))
+            var launchProfile = profile
+            launchProfile.startupTabs = profile.managerStartupTabs
+            try workspace.launch(launchProfile, launcher: RunnerLauncher(spawner: spawner, logDirectory: workspace.logsDirectory))
             starting.insert(profile.id)
             // 进程活着却一直没拿到锁（卡住）时，别让按钮永远停在"正在启动"。
             Task { [weak self] in
@@ -839,17 +897,10 @@ final class ManagerModel: ObservableObject {
                         creating: ProfileOrganization = .init(), accountSecrets: [UUID: String] = [:]) throws {
         let previousProfile = isNew ? nil : try workspace.profiles.record(id: profile.id)
         if let expectedProfile, previousProfile != expectedProfile { throw ProfileEditorError.changedExternally }
-        let credentialKey = ProfileProxy.credentialKey(for: profile.id)
-        let usesPrivateProxy = profile.privateProxy != nil || previousProfile?.privateProxy != nil
-        let previousPassword = usesPrivateProxy ? try credentials.password(forKey: credentialKey) : nil
-        var nextPassword: String?
-        if let proxy = profile.privateProxy, proxy.username != nil {
-            let canReusePassword = previousProfile?.privateProxy == proxy
-            nextPassword = privateProxyPassword ?? (canReusePassword ? previousPassword : nil)
-            guard nextPassword?.isEmpty == false else { throw ProxyManagementError.missingPassword }
-        }
-
-        try withProxyPassword(nextPassword, previous: previousPassword, key: credentialKey) {
+        try withPrivateProxyPassword(privateProxyPassword, for: profile.id,
+                                     from: previousProfile?.privateProxy, to: profile.privateProxy) { proxy in
+            var profile = profile
+            profile.privateProxy?.passwordRevision = proxy?.passwordRevision
             if let pendingCookieImport {
                 try workspace.pendingCookieImports.stage(pendingCookieImport, for: profile.id)
             }
@@ -874,6 +925,73 @@ final class ManagerModel: ObservableObject {
         }
     }
 
+    func credentialPreview(for key: String) async throws -> String? {
+        try await credentials.previewPassword(forKey: key)
+    }
+
+    func migrateAccountPassword(_ password: String, profileID: UUID, accountID: UUID, reference: UUID) throws {
+        guard !password.isEmpty else { return }
+        var migrated = false
+        try workspace.profiles.mutate(id: profileID, credentials: credentials) { profile in
+            guard let index = profile.accounts.firstIndex(where: { $0.id == accountID }),
+                  profile.accounts[index].password == nil,
+                  profile.accounts[index].passwordReference == reference else { return }
+            profile.accounts[index].password = password
+            profile.accounts[index].passwordReference = nil
+            migrated = true
+        }
+        if migrated { reload() }
+    }
+
+    private func scheduleAccountPasswordMigration(in profiles: [Profile]) {
+        guard accountPasswordMigrationTask == nil,
+              profiles.contains(where: { $0.accounts.contains { $0.password == nil && $0.passwordReference != nil } }) else { return }
+        accountPasswordMigrationTask = Task { [weak self] in
+            await self?.performLegacyAccountPasswordMigration()
+            self?.accountPasswordMigrationTask = nil
+        }
+    }
+
+    func migrateLegacyAccountPasswords() async {
+        if let accountPasswordMigrationTask {
+            await accountPasswordMigrationTask.value
+        } else {
+            await performLegacyAccountPasswordMigration()
+        }
+    }
+
+    private func performLegacyAccountPasswordMigration() async {
+        guard let profiles = try? workspace.profiles.all() else { return }
+        for profile in profiles {
+            for account in profile.accounts where account.password == nil {
+                guard let reference = account.passwordReference, !Task.isCancelled else { continue }
+                do {
+                    guard let password = try await credentialPreview(for: ProfilePlatformAccount.credentialKey(for: reference)),
+                          !Task.isCancelled else { continue }
+                    try migrateAccountPassword(password, profileID: profile.id, accountID: account.id, reference: reference)
+                } catch {
+                    // Locked legacy items stay intact; a later manager reload retries silently.
+                }
+            }
+        }
+    }
+
+    func updateProfileAccounts(for original: Profile, values: ProfileEditorValues) throws {
+        guard !hasPendingEdits(original.id) else { throw ProfileQuickEditError.fieldChanged }
+        var updated = original
+        try values.applyAccountsAndTabs(to: &updated)
+        guard updated != original else { return }
+        defer { reload() }
+        try workspace.profiles.mutate(id: original.id, accountSecrets: values.accountSecrets, credentials: credentials) { latest in
+            guard latest.accounts == original.accounts, latest.managerStartupTabs == original.managerStartupTabs else {
+                throw ProfileQuickEditError.fieldChanged
+            }
+            latest.accounts = updated.accounts
+            latest.managerStartupTabs = updated.managerStartupTabs
+        }
+        profileListRevealID = original.id
+    }
+
     /// 快捷编辑只替换出站，保留其他窗口在弹窗打开后写入的名称、备注等字段。
     func updateProfileProxy(for original: Profile, values: ProfileEditorValues,
                             executableURL: URL = SingboxProcessManager.defaultExecutableURL) async throws {
@@ -884,20 +1002,14 @@ final class ManagerModel: ObservableObject {
         }
         let replacement: ProfileProxy?
         if case .privateProxy(let proxy) = outbound { replacement = proxy } else { replacement = nil }
-        let key = ProfileProxy.credentialKey(for: original.id)
-        let previous = original.privateProxy != nil || replacement != nil ? try credentials.password(forKey: key) : nil
-        var next: String?
-        if let replacement, replacement.username != nil {
-            next = try profileProxyPassword(for: values) ?? (replacement == original.privateProxy ? previous : nil)
-            guard next?.isEmpty == false else { throw ProxyManagementError.missingPassword }
-        }
+        let password = try profileProxyPassword(for: values)
         do {
-            try withProxyPassword(next, previous: previous, key: key) {
+            try withPrivateProxyPassword(password, for: original.id, from: original.privateProxy, to: replacement) { proxy in
                 try workspace.profiles.mutate(id: original.id) { latest in
                     guard latest.outbound == original.outbound, latest.ipLookupService == original.ipLookupService else {
                         throw ProfileQuickEditError.fieldChanged
                     }
-                    latest.setOutbound(outbound)
+                    latest.setOutbound(proxy.map(Profile.Outbound.privateProxy) ?? outbound)
                     latest.ipLookupService = values.ipLookupService
                     if case .direct = outbound {
                         // 直连环境不能保留「跟随代理」的语言、时区模式。
@@ -921,8 +1033,9 @@ final class ManagerModel: ObservableObject {
         let name = Profile.duplicateName(for: profile.name, existing: Set(profiles.map(\.name)))
         let copy = profile.duplicated(name: name)
         do {
-            let password = profile.privateProxy?.username == nil
-                ? nil : try credentials.password(forKey: ProfileProxy.credentialKey(for: profile.id))
+            let password = try profile.privateProxy.flatMap { proxy in
+                proxy.username == nil ? nil : try credentials.password(forKey: proxy.credentialKey(for: profile.id))
+            }
             try save(copy, isNew: true, selectSavedProfile: false, privateProxyPassword: password)
             showProfileList(focusing: copy.id, newlyCreated: true)
         } catch {
@@ -944,9 +1057,7 @@ final class ManagerModel: ObservableObject {
                     defer { purging.remove(profile.id) }
                     try await DataStoreManager().removePersistentData(for: profile.id)
                 }
-                let key = ProfileProxy.credentialKey(for: profile.id)
-                let previous = profile.privateProxy == nil ? nil : try credentials.password(forKey: key)
-                try withProxyPassword(nil, previous: previous, key: key) {
+                try withPrivateProxyPassword(nil, for: profile.id, from: profile.privateProxy, to: nil) { _ in
                     try workspace.profiles.delete(id: profile.id, credentials: credentials)
                 }
                 workspace.removeRunnerArtifacts(for: profile.id)
@@ -1079,6 +1190,78 @@ final class ManagerModel: ObservableObject {
             reload()
         } catch {
             report(L10n.text("删除订阅「%@」失败", subscription.name), error)
+        }
+    }
+
+    // MARK: - 扩展
+
+    func reloadExtensions() {
+        do {
+            let records = try workspace.extensionRecords()
+            if records != extensions { extensions = records }
+        } catch {
+            extensions = []
+            report(L10n.text("读取扩展失败"), error)
+        }
+    }
+
+    func prepareExtension(from source: URL, replacing record: SafarierExtensionRecord? = nil) async {
+        guard !processingExtension, sheet == nil else { return }
+        processingExtension = true
+        defer { processingExtension = false }
+        do {
+            let package = try await Task.detached(priority: .userInitiated) { [workspace] in
+                try workspace.prepareExtension(from: source, replacing: record)
+            }.value
+            guard selection == .extensions, sheet == nil else { return }
+            sheet = .installExtension(package)
+        } catch {
+            report(L10n.text("读取扩展失败"), error)
+        }
+    }
+
+    func installExtension(_ package: ExtensionPackage) async {
+        guard !processingExtension else { return }
+        processingExtension = true
+        sheet = nil
+        defer { processingExtension = false }
+        do {
+            _ = try await Task.detached(priority: .userInitiated) { [workspace] in
+                try workspace.installExtension(package)
+            }.value
+        } catch let error as ExtensionPackage.CleanupError {
+            report(L10n.text("清理旧扩展文件失败"), error.underlying)
+        } catch {
+            report(L10n.text("安装扩展失败"), error)
+        }
+        reloadExtensions()
+    }
+
+    func setExtensionEnabled(_ enabled: Bool, for record: SafarierExtensionRecord) {
+        do { try workspace.setExtensionEnabled(enabled, for: record) }
+        catch { report(L10n.text("保存扩展设置失败"), error) }
+        reloadExtensions()
+    }
+
+    func delete(_ record: SafarierExtensionRecord) {
+        do {
+            try workspace.removeExtension(record)
+            cleanUpExtensionPackages()
+        } catch {
+            report(L10n.text("删除扩展失败"), error)
+        }
+        reloadExtensions()
+    }
+
+    private func cleanUpExtensionPackages() {
+        Task {
+            do {
+                try await Task.detached(priority: .utility) { [workspace] in
+                    try workspace.cleanUpUnusedExtensionPackages()
+                }.value
+            } catch {
+                report(L10n.text("清理旧扩展文件失败"), error)
+            }
         }
     }
 

@@ -23,6 +23,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
     public var spiOverride: SPIFeatures?
     /// 后台模式启动：打开浏览窗口但不调用 `NSApp.activate` 抢占用户当前前台焦点。
     public var background: Bool
+    public var showProfileInfo: Bool
 
     public init(
         profileID: UUID,
@@ -32,6 +33,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         probe: Bool = false,
         spiOverride: SPIFeatures? = nil,
         background: Bool = false,
+        showProfileInfo: Bool = false,
         startURLs: [URL]? = nil
     ) {
         self.profileID = profileID
@@ -41,6 +43,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         self.probe = probe
         self.spiOverride = spiOverride
         self.background = background
+        self.showProfileInfo = showProfileInfo
     }
 
     /// 不含可执行文件路径本身。
@@ -55,6 +58,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         if background {
             args.append("--background")
         }
+        if showProfileInfo { args.append("--profile-info") }
         if let spiOverride {
             args += ["--spi", spiOverride.description]
         }
@@ -86,6 +90,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
         var probe = false
         var spiOverride: SPIFeatures?
         var background = false
+        var showProfileInfo = false
 
         var index = 1
         func value(after flag: String) throws -> String {
@@ -107,6 +112,8 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
                 startURLs.append(url)
             case "--probe":
                 probe = true
+            case "--profile-info":
+                showProfileInfo = true
             case "--background":
                 background = true
             case "--spi":
@@ -137,6 +144,7 @@ public struct RunnerLaunchSpec: Equatable, Sendable {
             probe: probe,
             spiOverride: spiOverride,
             background: background,
+            showProfileInfo: showProfileInfo,
             startURLs: startURLs
         )
     }

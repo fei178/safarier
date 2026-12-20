@@ -44,7 +44,7 @@ On macOS 14 or later with Xcode installed, run the following from the project di
 scripts/dev.sh
 ```
 
-To build `Safarier.app`, see the [packaging instructions](CONTRIBUTING.md#package-the-app).
+To build `起源浏览器.app`, see the [packaging instructions](CONTRIBUTING.md#package-the-app).
 
 ---
 
@@ -87,7 +87,9 @@ safarier proxy update EXIT_PROXY_ID --upstream-json-file /path/to/outbound.json
 safarier proxy update EXIT_PROXY_ID --upstream-proxy none
 ```
 
-Saved proxy passwords remain in Keychain. Custom JSON may contain credentials and is stored in the proxy metadata file with `0600` permissions; remove credentials before sharing it.
+Proxy passwords stay in Keychain and appear as plain text in the editor without an authorization prompt. If macOS blocks access after an update, re-enter the password in **Edit proxy** or **Proxies** and save. Leaving the field blank does not overwrite the saved password.
+
+Custom JSON may contain credentials and is stored in the proxy metadata file with `0600` permissions; remove credentials before sharing it.
 
 Saving any upstream uses proxy document version 2. Older Safarier versions reject that file instead of silently using a single hop. Before downgrading, remove all upstreams and save them in the newer version. Chains saved by earlier development builds must be saved again to gain this protection.
 
@@ -102,6 +104,8 @@ Saving any upstream uses proxy document version 2. Older Safarier versions rejec
 Safarier is designed to feel right at home for every Mac and Safari user:
 
 - **Unified Safari Toolbar & Smart Address Bar**: Displays the current environment badge, security lock, loading progress, and supports right-click **Paste and Go / Paste and Search**.
+- **Accounts and Passwords**: On a matching HTTPS sign-in page, the browser automatically fills recognized empty login fields from this profile. If several accounts match, a chooser appears instead. Use the exact sign-in host (a domain without `www.` also matches its `www.` site). On a recognized 2FA page, the browser shows the current code for you to copy. It accepts Base32 keys and six-digit, 30-second SHA1 TOTP setup links. The key next to the address bar also lets you view codes and save or update a password in Keychain. If automatic filling is unavailable, focus a login field and press `⇧⌘L`. The browser does not capture passwords typed on the web page or submit the form.
+- **Extension Management** (macOS 15.4+ to run extensions): In the manager sidebar, choose **Extension Management** and drop or select a ZIP, a folder containing `manifest.json`, or an `.appex` bundle. A ZIP may include a parent folder and must contain just one extension. Packages stay on this Mac and start disabled. Enabling an extension applies to all existing and future profiles. It can run scripts on permitted sites, but its data stays separate per profile. Previously enabled per-profile extensions require confirmation before global use. Choose **Update** to review a newer package and its permissions. A successful update unloads and deletes the old package without keeping a backup. Restart running profiles to load the new version. Enabled extension icons appear on all pages. Click an icon to open its pop-up or the puzzle piece to see the full list and load status.
 - **Complete Safari Right-Click Menu**: Open links, images, videos, or frames in a new tab, background tab, or new window; save pages; inspect elements; or highlight text and **Search with Google directly inside the current environment's proxy** (never jumping out to your system default browser).
 - **Seamless Multi-Window & Multi-Tab Workflow**: Native macOS tabs, tab overview grid, and instant **`⌘\`` / `⌘·`** switching across multiple windows and environments.
 
@@ -127,7 +131,7 @@ For the project layout, runtime capability checks, proxy behavior and verificati
 
 ## License & Acknowledgments
 
-Safarier is built natively with Swift and Apple WebKit for macOS. `Safarier.app` bundles an unmodified Universal helper build of [SagerNet/sing-box](https://sing-box.sagernet.org/) (GPL-3.0-or-later) for multi-protocol proxy routing; full license notices are included inside the application bundle under `Contents/Resources/ThirdParty/sing-box/`.
+Safarier is built natively with Swift and Apple WebKit for macOS. `起源浏览器.app` bundles an unmodified Universal helper build of [SagerNet/sing-box](https://sing-box.sagernet.org/) (GPL-3.0-or-later) for multi-protocol proxy routing; full license notices are included inside the application bundle under `Contents/Resources/ThirdParty/sing-box/`.
 
 - Community & Links: [LINUX DO](https://linux.do)
 

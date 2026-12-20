@@ -27,7 +27,7 @@ let package = Package(
         // 私有接口只出现在可选的 SPIPrivacyAdapter 里，经 SafarierObjCSupport 动态探测、失败降级。
         .target(name: "SafarierWebKit", dependencies: ["SafarierCore", "SafarierObjCSupport"]),
         // 命令行 Manager + AppKit Runner（同一个二进制，`run` 子命令进入 Runner 模式）。
-        .executableTarget(name: "Safarier", dependencies: ["SafarierCore", "SafarierNetwork", "SafarierWebKit"]),
+        .executableTarget(name: "Safarier", dependencies: ["SafarierCore", "SafarierNetwork", "SafarierWebKit", "SafarierObjCSupport"]),
         .testTarget(name: "SafarierCoreTests", dependencies: ["SafarierCore"]),
         .testTarget(name: "SafarierNetworkTests", dependencies: ["SafarierNetwork", "SafarierCore"]),
         .testTarget(name: "SafarierWebKitTests", dependencies: ["SafarierWebKit", "SafarierObjCSupport"]),

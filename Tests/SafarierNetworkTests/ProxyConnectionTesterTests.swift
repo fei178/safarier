@@ -10,6 +10,8 @@ final class ProxyConnectionTesterTests: XCTestCase {
         for service in IPLookupService.allCases {
             let result = try await fixture.check(.socks5, path: service.rawValue, service: service)
             XCTAssertEqual(result.exitIP, "2001:db8::7")
+            XCTAssertEqual(result.countryCode, service == .ip2Location ? "US" : nil)
+            XCTAssertEqual(result.locality, service == .ip2Location ? "Region / City" : nil)
             do {
                 _ = try await fixture.check(.socks5, path: "trace", service: service)
                 XCTFail("不能将其他渠道的响应算作成功")
@@ -36,6 +38,8 @@ final class ProxyConnectionTesterTests: XCTestCase {
         for kind in ProxyKind.allCases {
             let result = try await fixture.check(kind, password: "test-secret")
             XCTAssertEqual(result.exitIP, "203.0.113.7")
+            XCTAssertEqual(result.countryCode, "SG")
+            XCTAssertNil(result.locality)
             XCTAssertGreaterThan(result.duration, 0)
         }
         let requests = try String(contentsOf: fixture.root.appendingPathComponent("proxy-requests"), encoding: .utf8)
@@ -220,8 +224,8 @@ class Page(http.server.BaseHTTPRequestHandler):
             deadline=time.monotonic()+5
             while not (root/'barrier-release').exists() and time.monotonic()<deadline:time.sleep(0.01)
         if self.path=='/stall':time.sleep(4)
-        body=b'ip=invalid\n' if self.path=='/invalid' else b'ip=203.0.113.7\n'
-        if self.path=='/IP2Location':body=b'{"ip":"2001:db8::7"}'
+        body=b'ip=invalid\n' if self.path=='/invalid' else b'ip=203.0.113.7\nloc=SG\n'
+        if self.path=='/IP2Location':body=b'{"ip":"2001:db8::7","country_code":"US","region_name":"Region","city_name":"City"}'
         if self.path=='/ip-api':body=b'{"status":"success","query":"2001:db8::7"}'
         if self.path=='/IPFoxy':body=b'{"code":0,"data":{"ip":"2001:db8::7"}}'
         self.send_response(503 if self.path=='/status' else 200)

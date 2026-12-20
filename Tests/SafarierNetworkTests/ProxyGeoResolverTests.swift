@@ -64,9 +64,10 @@ final class ProxyGeoResolverTests: XCTestCase {
     // MARK: - 探测顺序与回退
 
     func testLookupSuccessStopsAtFirstEndpoint() throws {
-        let fake = FakeFetch([Self.ipwhois: #"{"ip":"2001:db8::1","success":true,"country_code":"TH","timezone":{"id":"Asia/Bangkok"}}"#])
+        let fake = FakeFetch([Self.ipwhois: #"{"ip":"2001:db8::1","success":true,"country_code":"TH","region":"Region","city":"City","timezone":{"id":"Asia/Bangkok"}}"#])
         let result = try XCTUnwrap(ProxyGeoResolver.resolve(proxy: proxy, password: nil, nodeHint: "🇯🇵 Tokyo", fetch: fake.fetch))
         XCTAssertEqual(result.exitIP, "2001:db8::1")
+        XCTAssertEqual(result.locality, "Region / City")
         XCTAssertEqual(ProxyGeoResult(relaunchedFrom: result.relaunchEnvironment), result)
         XCTAssertEqual(result.countryCode, "TH")
         XCTAssertEqual(result.languages, ["th-TH", "th"])

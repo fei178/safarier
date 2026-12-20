@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 交叉编译 Safarier 自带的精简版 sing-box：darwin/arm64（Apple 芯片）和 darwin/amd64（Intel）两个切片，
-# 由 build-app.sh 合并成 Universal 后打进 Safarier.app/Contents/Helpers。
+# 由 build-app.sh 合并成 Universal 后打进 起源浏览器.app/Contents/Helpers。
 # 在编译机上跑（不在 Mac 上编译），产物取回到 .build/sing-box/（sing-box-arm64、sing-box-amd64、LICENSE、COPYING、SOURCE；
 # 有 lipo 时另有合并好的 Universal sing-box）：
 #   remote-build --fetch out/sing-box:.build -- scripts/build-singbox.sh
@@ -52,7 +52,7 @@ grep -q 'GNU GENERAL PUBLIC LICENSE' "$OUT/COPYING"
   echo "sing-box ${VERSION}，GPL-3.0-or-later（版权声明见 LICENSE，许可证全文见 COPYING），未修改源码。"
   echo "源码：https://github.com/SagerNet/sing-box/tree/v${VERSION}（commit $(git -C "$SRC" rev-parse HEAD)）"
   echo "工具链：$(go version)；build tags：${TAGS:-无}；CGO_ENABLED=0"
-  echo "Safarier.app 里的 sing-box 是下面各切片用 lipo -create 合并的 Universal 文件："
+  echo "起源浏览器.app 里的 sing-box 是下面各切片用 lipo -create 合并的 Universal 文件："
   for arch in $ARCHS; do
     echo "  darwin/${arch}：CGO_ENABLED=0 GOOS=darwin GOARCH=$arch go build -trimpath -tags \"$TAGS\" -ldflags \"$LDFLAGS\" ./cmd/sing-box"
     echo "    sha256 $(sha256 "$OUT/sing-box-$arch")"

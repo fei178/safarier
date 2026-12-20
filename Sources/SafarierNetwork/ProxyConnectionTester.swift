@@ -4,11 +4,15 @@ import SafarierCore
 
 public struct ProxyConnectionResult: Equatable, Sendable {
     public let exitIP: String
+    public let countryCode: String?
+    public let locality: String?
     public let duration: TimeInterval
     public let testedAt: Date
 
-    public init(exitIP: String, duration: TimeInterval, testedAt: Date = Date()) {
+    public init(exitIP: String, duration: TimeInterval, testedAt: Date = Date(), countryCode: String? = nil, locality: String? = nil) {
         self.exitIP = exitIP
+        self.countryCode = countryCode
+        self.locality = locality
         self.duration = duration
         self.testedAt = testedAt
     }
@@ -161,12 +165,10 @@ public enum ProxyConnectionTester {
         }
         guard status == 200 else { throw ProxyConnectionError.http(status) }
         guard metrics.count == 3, let duration = Double(metrics[2]), duration.isFinite, duration >= 0,
-              let body = try? Data(contentsOf: bodyURL),
-              let ip = exitIP(in: body, service: service)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              ProxyStringParser.isIPAddress(ip) else {
+              let body = try? Data(contentsOf: bodyURL) else {
             throw ProxyConnectionError.invalidResponse
         }
-        return ProxyConnectionResult(exitIP: ip, duration: duration)
+        return try observation(in: body, service: service, duration: duration)
     }
 
     static func traceIP(in body: String) -> String? {
@@ -175,33 +177,50 @@ public enum ProxyConnectionTester {
 
     /// 仅供显式使用系统网络的环境。配置了代理的环境始终走 check(proxy:password:)。
     public static func systemExitIP() async throws -> String {
+        try await systemExit(service: nil).exitIP
+    }
+
+    public static func systemExit(service: IPLookupService?) async throws -> ProxyConnectionResult {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = timeout
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let (data, response) = try await session.data(from: endpoint)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let ip = traceIP(in: String(decoding: data, as: UTF8.self)), ProxyStringParser.isIPAddress(ip) else {
-            throw ProxyConnectionError.invalidResponse
-        }
-        return ip
+        let url = try service.map { try lookupURL(service: $0, apiKey: "") } ?? endpoint
+        let start = Date()
+        let (data, response) = try await session.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ProxyConnectionError.invalidResponse }
+        return try observation(in: data, service: service, duration: Date().timeIntervalSince(start))
     }
 
-    private static func exitIP(in body: Data, service: IPLookupService?) -> String? {
-        guard let service else {
-            return traceIP(in: String(decoding: body, as: UTF8.self))
+    /// IP 和位置必须来自同一份响应，轮换出口不再额外请求一次定位。
+    private static func observation(in body: Data, service: IPLookupService?, duration: TimeInterval) throws -> ProxyConnectionResult {
+        let address: String?
+        var country: String?
+        var locality: String?
+        if let service {
+            guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { throw ProxyConnectionError.invalidResponse }
+            switch service {
+            case .ip2Location:
+                address = json["ip"] as? String
+                country = json["country_code"] as? String
+                let places = ["region_name", "city_name"].compactMap { json[$0] as? String }.filter { !$0.isEmpty && $0 != "-" }
+                if !places.isEmpty { locality = places.joined(separator: " / ") }
+            case .ipAPI:
+                guard json["status"] as? String == "success" else { throw ProxyConnectionError.invalidResponse }
+                address = json["query"] as? String
+            case .ipFoxy:
+                guard json["code"] as? Int == 0 else { throw ProxyConnectionError.invalidResponse }
+                address = (json["data"] as? [String: Any])?["ip"] as? String
+            }
+        } else {
+            let trace = String(decoding: body, as: UTF8.self)
+            address = traceIP(in: trace)
+            country = ProxyGeoResolver.parse(trace, kind: .cloudflareTrace)?.country
         }
-        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return nil }
-        switch service {
-        case .ip2Location:
-            return json["ip"] as? String
-        case .ipAPI:
-            guard json["status"] as? String == "success" else { return nil }
-            return json["query"] as? String
-        case .ipFoxy:
-            guard json["code"] as? Int == 0 else { return nil }
-            return (json["data"] as? [String: Any])?["ip"] as? String
+        guard let ip = address?.trimmingCharacters(in: .whitespacesAndNewlines), ProxyStringParser.isIPAddress(ip) else {
+            throw ProxyConnectionError.invalidResponse
         }
+        return ProxyConnectionResult(exitIP: ip, duration: duration, countryCode: country, locality: locality)
     }
 }

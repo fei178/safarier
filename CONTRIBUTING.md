@@ -98,7 +98,7 @@ All tests must pass with no compiler warnings. Some tests use real WebKit, and s
 ### Headless probe
 
 ```sh
-swift run Safarier profile list                 # or /Applications/Safarier.app/Contents/MacOS/Safarier
+swift run Safarier profile list                 # or /Applications/起源浏览器.app/Contents/MacOS/Safarier
 swift run Safarier probe <PROFILE_ID> [--url https://example.com] [--spi afp,tz,safari,fontlist]
 ```
 
@@ -118,13 +118,15 @@ Attach the relevant part of the probe output to any PR that changes simulation, 
 
 ### Package the app
 
+For local builds, replace `dist/起源浏览器.app` in place. Do not create per-build subdirectories or remove other files from `dist`.
+
 ```sh
 scripts/build-singbox.sh                        # cross-compiles darwin/arm64 + amd64 sing-box (needs Go)
 scripts/build-mieru.sh                          # fetch and verify both official macOS Mieru architectures
-SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/Safarier.app
+SINGBOX_DIR=out/sing-box scripts/build-app.sh   # dist/起源浏览器.app
 ```
 
-`SAFARIER_ARCH` selects `universal` (default), `arm64` or `x86_64`. `SAFARIER_VERSION` overrides the version and `SAFARIER_ICON_STYLE` picks the icon (`meridian`, `prism`, `titanium`, `shield`). The app is ad-hoc signed. Check it with `codesign --verify --deep --strict dist/Safarier.app` and `lipo -archs`.
+`SAFARIER_ARCH` selects `universal` (default), `arm64` or `x86_64`. `SAFARIER_VERSION` overrides the version. The icon is built offline from the [Microsoft Fluent Emoji ringed planet](https://github.com/microsoft/fluentui-emoji/tree/main/assets/Ringed%20planet/Color) SVG (MIT). The app is ad-hoc signed. Check it with `codesign --verify --deep --strict dist/起源浏览器.app` and `lipo -archs`.
 
 ## 4. Submitting Issues & PRs
 

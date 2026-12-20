@@ -95,13 +95,6 @@ public struct WebViewConfigurationFactory {
         report.set(.unverified(PrivacyCapabilityReport.webAuthenticationBoundary), for: .webAuthentication)
         report.set(.notRequested, for: .legacyDOMEvents)
         let configuration = WKWebViewConfiguration()
-        let extensionMount: (runtime: (any WebExtensionRuntimeProtocol)?, state: CapabilityState)
-        if let extensionWorkspace {
-            extensionMount = WebExtensionSupport.attach(profile: profile, workspace: extensionWorkspace, to: configuration)
-        } else {
-            extensionMount = (nil, .notRequested)
-        }
-        report.set(extensionMount.state, for: .webExtensions)
 
         // 开着 Safari 专有接口时照 Safari 建数据存储（无痕配置、智能防跟踪）；否则只用公开 API。
         let store: WKWebsiteDataStore
@@ -124,7 +117,7 @@ public struct WebViewConfigurationFactory {
                 throw WebViewConfigurationError.proxyNotFound(proxyID)
             }
             guard proxy.id == proxyID else { throw WebViewConfigurationError.proxyMismatch(expected: proxyID, got: proxy.id) }
-            let key = profile.privateProxy == nil ? proxy.credentialKey : ProfileProxy.credentialKey(for: profile.id)
+            let key = profile.privateProxy?.credentialKey(for: profile.id) ?? proxy.credentialKey
             let password = proxy.username == nil ? nil : try credentials.password(forKey: key)
             try ProxyConfigurationBuilder.apply(proxy, password: password, to: store)
             report.set(
@@ -168,7 +161,7 @@ public struct WebViewConfigurationFactory {
             let text = "applicationNameForUserAgent = \(safariApplicationName)\(note)"
             report.set(userAgentVersion?.matchesEngine == false ? .degraded(text) : .active(text), for: .safariUserAgent)
         } else {
-            report.set(.unavailable(L10n.text("找不到 /Applications/Safari.app，保持 WebKit 默认 UA")), for: .safariUserAgent)
+            report.set(.unavailable(L10n.text("未找到系统浏览器版本，保留 WebKit 默认 UA")), for: .safariUserAgent)
         }
 
         report.set(
@@ -180,8 +173,14 @@ public struct WebViewConfigurationFactory {
             for: .displayCapabilities
         )
         privacy.apply(to: configuration, for: profile, report: &report)
+
+        // 扩展控制器在构造时复制配置。必须等环境存储、代理和隐私设置全部就绪后再加载扩展。
+        let extensionMount = extensionWorkspace.map {
+            WebExtensionSupport.attach(profile: profile, workspace: $0, to: configuration)
+        }
+        report.set(extensionMount?.state ?? .notRequested, for: .webExtensions)
         let privacy = privacy
-        return Output(configuration: configuration, extensionRuntime: extensionMount.runtime, report: report, preparePopup: { popup in
+        return Output(configuration: configuration, extensionRuntime: extensionMount?.runtime, report: report, preparePopup: { popup in
             var popupReport = PrivacyCapabilityReport()
             privacy.applyToPopup(popup, for: profile, report: &popupReport)
             return popupReport

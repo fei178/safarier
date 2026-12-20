@@ -46,7 +46,7 @@ final class DataStoreManagerTests: XCTestCase {
         let created = manager.safariDataStore(for: Profile(name: "Eph", mode: .ephemeral))
         XCTAssertFalse(created.store.isPersistent, "临时环境绝不落盘")
         guard case .active(let text) = created.state else { return XCTFail("\(created.state)") }
-        XCTAssertTrue(text.contains("Safari 无痕同款内存数据存储（快速证书校验、缓存推测校验已打开，回读一致）"), text)
+        XCTAssertTrue(text.contains("起源无痕内存数据存储（快速证书校验、缓存推测校验已打开，回读一致）"), text)
         XCTAssertTrue(text.contains("智能防跟踪（ITP）开启（回读一致）"), text)
         XCTAssertTrue(try statistics(created.store))
         XCTAssertFalse(created.store === manager.safariDataStore(for: Profile(name: "Eph", mode: .ephemeral)).store, "每次新建一个")
@@ -62,7 +62,7 @@ final class DataStoreManagerTests: XCTestCase {
         let created = DataStoreManager(symbols: symbols).safariDataStore(for: Profile(name: "Eph", mode: .ephemeral))
         XCTAssertFalse(created.store.isPersistent)
         guard case .active(let text) = created.state else { return XCTFail("\(created.state)") }
-        XCTAssertTrue(text.hasPrefix("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；Safari 无痕数据存储配置不可用，已退回公开 API"), text)
+        XCTAssertTrue(text.hasPrefix("WKWebsiteDataStore.nonPersistent()，窗口关闭即销毁；起源无痕数据存储配置不可用，已退回公开 API"), text)
         XCTAssertTrue(text.contains("本机引擎没有智能防跟踪开关，保持默认"), text)
     }
 
@@ -107,7 +107,7 @@ final class DataStoreManagerTests: XCTestCase {
         XCTAssertFalse(output.configuration.websiteDataStore.isPersistent)
         XCTAssertEqual(output.configuration.websiteDataStore.proxyConfigurations.count, 1, "代理配置在照 Safari 建的数据存储上照常生效")
         if NSClassFromString(DataStoreManager.Symbols.webKit.configurationClass) != nil {
-            XCTAssertTrue(output.report[.dataIsolation].summary.contains("Safari 无痕同款内存数据存储"), output.report[.dataIsolation].summary)
+            XCTAssertTrue(output.report[.dataIsolation].summary.contains("起源无痕内存数据存储"), output.report[.dataIsolation].summary)
         }
 
         let publicOnly = try WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), safariApplicationName: nil)

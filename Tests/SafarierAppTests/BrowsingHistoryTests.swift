@@ -27,7 +27,7 @@ final class TestBrowserEnvironment {
     }
 
     /// 同一个环境再开一次会话（模拟下次启动）。
-    func makeSession(profile: Profile) throws -> BrowserSession {
+    func makeSession(profile: Profile, loginCredentials: any CredentialStore = InMemoryCredentialStore()) throws -> BrowserSession {
         _ = NSApplication.shared
         var webKitProfile = profile
         webKitProfile.mode = .ephemeral
@@ -35,7 +35,7 @@ final class TestBrowserEnvironment {
         let factory = WebViewConfigurationFactory(credentials: InMemoryCredentialStore(), userAgentVersion: choice)
         let output = try factory.make(profile: webKitProfile, proxy: nil, processLanguages: [])
         let session = BrowserSession(profile: profile, output: output, outboundDescription: "直连", diagnostics: SPIDiagnostics(),
-                                     workspace: workspace, preferences: preferences)
+                                     workspace: workspace, preferences: preferences, loginCredentials: loginCredentials)
         sessions.append(session)
         return session
     }

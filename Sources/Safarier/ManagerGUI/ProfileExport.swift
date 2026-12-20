@@ -80,7 +80,7 @@ struct ProfileExportTarget: Identifiable {
         }
     }
 
-    static func writeWorkbook(_ table: [[String]], sheetName: String = "Profiles", to url: URL) throws {
+    static func writeWorkbook(_ table: [[String]], sheetName: String = "Profiles", textColumns: Bool = false, to url: URL) throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -96,6 +96,7 @@ struct ProfileExportTarget: Identifiable {
               <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
               <Override PartName="/xl/workbook.xml" ContentType="\(types).sheet.main+xml"/>
               <Override PartName="/xl/worksheets/sheet1.xml" ContentType="\(types).worksheet+xml"/>
+              <Override PartName="/xl/styles.xml" ContentType="\(types).styles+xml"/>
             </Types>
             """,
             "_rels/.rels": """
@@ -105,7 +106,23 @@ struct ProfileExportTarget: Identifiable {
             <workbook xmlns="\(spreadsheet)" xmlns:r="\(office)"><sheets><sheet name="\(spreadsheetText(sheetName))" sheetId="1" r:id="r1"/></sheets></workbook>
             """,
             "xl/_rels/workbook.xml.rels": """
-            <Relationships xmlns="\(rels)"><Relationship Id="r1" Type="\(office)/worksheet" Target="worksheets/sheet1.xml"/></Relationships>
+            <Relationships xmlns="\(rels)">
+              <Relationship Id="r1" Type="\(office)/worksheet" Target="worksheets/sheet1.xml"/>
+              <Relationship Id="r2" Type="\(office)/styles" Target="styles.xml"/>
+            </Relationships>
+            """,
+            "xl/styles.xml": """
+            <styleSheet xmlns="\(spreadsheet)">
+              <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+              <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+              <borders count="1"><border/></borders>
+              <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+              <cellXfs count="2">
+                <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+                <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+              </cellXfs>
+              <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+            </styleSheet>
             """
         ]
         for (path, xml) in files {
@@ -116,7 +133,12 @@ struct ProfileExportTarget: Identifiable {
         let sheetPath = "xl/worksheets/sheet1.xml"
         let sheet = dir.appendingPathComponent(sheetPath)
         try fm.createDirectory(at: sheet.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var contents = "<worksheet xmlns=\"\(spreadsheet)\"><sheetData>"
+        var contents = "<worksheet xmlns=\"\(spreadsheet)\">"
+        if textColumns, let headers = table.first, !headers.isEmpty {
+            // 模板的空白列也用 Excel 文本格式，防止输入账号、密码时丢掉前导零或转成公式。
+            contents += "<cols><col min=\"1\" max=\"\(headers.count)\" width=\"18\" customWidth=\"1\" style=\"1\"/></cols>"
+        }
+        contents += "<sheetData>"
         for row in table {
             contents += "<row>"
             for value in row {

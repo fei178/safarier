@@ -102,7 +102,7 @@ struct StartupTabsSection: View {
                 headerStatusBadge(enabledCount: enabledCount, totalCount: tabs.count)
             }
         } footer: {
-            Text("启动时按顺序打开已启用的网址，第 1 个启用项同时作为主页（⇧⌘H）。修改在下次启动时生效。")
+            Text("启动时先显示环境信息，再按顺序打开已启用的网址。第 1 个启用的网址也是主页（⇧⌘H）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -174,7 +174,7 @@ struct StartupTabsSection: View {
             VStack(spacing: 3) {
                 Text("未配置启动页签")
                     .font(.callout.weight(.medium))
-                Text("启动时默认打开起始页，可按顺序添加多个常用网址。")
+                Text("启动时只显示环境信息，可按顺序添加多个常用网址。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)

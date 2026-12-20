@@ -22,15 +22,15 @@ extension SingboxProcessError: CustomStringConvertible {
         case .notRunning: return L10n.text("这个环境的 sing-box 没有在运行。")
         case .executableNotFound(let url):
             return L10n.text(
-                "找不到 sing-box（%@），订阅节点要靠它连出去。Safarier.app 里自带一份；"
+                "找不到 sing-box（%@），订阅节点要靠它连出去。起源浏览器.app 里自带一份；"
                     + "单独用命令行版时请 brew install sing-box，或用环境变量 SAFARIER_SINGBOX 指定路径。",
                 url.path
             )
         case .quarantined(let url):
             return L10n.text(
                 "macOS 拦下了自带的 sing-box：%@ 带着下载来的隔离标记，而且所在位置是只读的"
-                    + "（多半是 App 还在「下载」里，被系统放到了临时位置运行）。把 Safarier.app 拖进「应用程序」，"
-                    + "或在终端运行 xattr -dr com.apple.quarantine /Applications/Safarier.app，再重新打开。",
+                    + "（多半是 App 还在「下载」里，被系统放到了临时位置运行）。把 起源浏览器.app 拖进「应用程序」，"
+                    + "或在终端运行 xattr -dr com.apple.quarantine /Applications/起源浏览器.app，再重新打开。",
                 url.path
             )
         case .noFreePort: return L10n.text("127.0.0.1 上没有空闲端口给 sing-box。")
@@ -94,7 +94,7 @@ public final class SingboxProcessManager: @unchecked Sendable {
             .map { URL(fileURLWithPath: $0) }
     }
 
-    /// `Safarier.app/Contents/MacOS/Safarier` 旁边的 `Contents/Helpers/sing-box`（scripts/build-app.sh 放进去的）。
+    /// `起源浏览器.app/Contents/MacOS/Safarier` 旁边的 `Contents/Helpers/sing-box`（scripts/build-app.sh 放进去的）。
     /// 不是从 .app 里运行（swift run、测试）时为 nil。
     public static func bundledExecutableURL(mainExecutable: URL = RunnerLauncher.currentExecutableURL()) -> URL? {
         let macOS = mainExecutable.resolvingSymlinksInPath().deletingLastPathComponent()
@@ -107,7 +107,7 @@ public final class SingboxProcessManager: @unchecked Sendable {
 
     static let quarantineAttribute = "com.apple.quarantine"
 
-    /// 从浏览器下载的压缩包解出来的文件都带隔离标记。用户在「仍要打开」里放行的是 Safarier.app，
+    /// 从浏览器下载的压缩包解出来的文件都带隔离标记。用户在「仍要打开」里放行的是 起源浏览器.app，
     /// 里面的 sing-box 不跟着放行，直接拉起会卡在 Gatekeeper 的确认框上，最后被拒绝。
     /// 它在 App 签名的封装里，所以只对自带的这一份去掉标记；别处的 sing-box 不动。
     static func clearQuarantine(of executable: URL, bundled: URL? = bundledExecutableURL()) throws {

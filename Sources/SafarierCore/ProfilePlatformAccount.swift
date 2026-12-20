@@ -1,17 +1,46 @@
 import Foundation
 
-/// 登录资料只保存平台、账号名和钥匙串引用。复制环境可共用不可变引用，修改时生成新引用。
+/// 登录资料保存平台、账号名和密码；旧版本迁移来的密码引用仍可读取。2FA 密钥继续留在钥匙串。
 public struct ProfilePlatformAccount: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var platform: String
     public var username: String
+    public var password: String?
     public var passwordReference: UUID?
     public var twoFactorReference: UUID?
 
-    public init(id: UUID = UUID(), platform: String, username: String = "") {
+    public init(id: UUID = UUID(), platform: String, username: String = "", password: String? = nil) {
         self.id = id
         self.platform = platform
         self.username = username
+        self.password = password
+    }
+
+    public var hasPassword: Bool { password?.isEmpty == false || passwordReference != nil }
+
+    public func resolvedPassword(in store: any CredentialStore) async throws -> String {
+        if let password, !password.isEmpty { return password }
+        guard let reference = passwordReference else { throw ProfileAccountError.missingSecret }
+        return try await Self.secret(for: reference, in: store)
+    }
+
+    public static func credentialKey(for reference: UUID) -> String {
+        "profile-account." + reference.uuidString
+    }
+
+    public static func secret(for reference: UUID, in store: any CredentialStore) async throws -> String {
+        guard let value = try await store.previewPassword(forKey: credentialKey(for: reference)) else {
+            throw ProfileAccountError.missingSecret
+        }
+        return value
+    }
+
+    static let amazonOrders = URL(string: "https://www.amazon.com/gp/css/order-history?ref_=nav_orders_first")!
+
+    /// 同一环境的多个 Amazon 账号共用一个订单页。使用账号 ID，反复打开旧记录时草稿身份不变。
+    public var defaultTab: StartupTab? {
+        guard let domain = Self.domain(platform), domain == "amazon.com" || domain == "www.amazon.com" else { return nil }
+        return StartupTab(id: id, url: Self.amazonOrders)
     }
 
     public static func domain(_ raw: String) -> String? {

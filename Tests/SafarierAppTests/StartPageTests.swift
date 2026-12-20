@@ -244,7 +244,7 @@ final class StartPageTests: XCTestCase {
         for card in view.cards { XCTAssertEqual(card.frame.size, StartPageView.cardSize) }
         XCTAssertEqual(view.cards[0].titleLabel.stringValue, "工作")
         XCTAssertEqual(view.cards[0].subtitleLabel.stringValue, "持久环境 · Mac mini (M4 · 4K Retina)")
-        XCTAssertEqual(view.cards[0].sourceLabel.stringValue, "来自 Safarier 环境护盾 ›")
+        XCTAssertEqual(view.cards[0].sourceLabel.stringValue, "来自起源浏览器环境护盾 ›")
         XCTAssertEqual(view.cards[1].titleLabel.stringValue, "订阅「机场」节点「🇯🇵 Tokyo」（经 sing-box）")
         XCTAssertEqual(view.cards[1].subtitleLabel.stringValue, "语言：ja-JP, ja · 时区：Asia/Tokyo（跟随代理出口）")
         XCTAssertEqual(view.cards[1].sourceLabel.stringValue, "点击检测出口 IP ›")
@@ -253,7 +253,7 @@ final class StartPageTests: XCTestCase {
         let banner = try XCTUnwrap(view.banner)
         XCTAssertEqual(banner.frame.height, 92)
         XCTAssertEqual(banner.protectionValue.stringValue, "4 项原生保护")
-        XCTAssertEqual(banner.protectionDetail.stringValue, "Safari 原生防指纹护盾已阻止跨站追踪器剖析此环境")
+        XCTAssertEqual(banner.protectionDetail.stringValue, "起源浏览器原生防指纹护盾已阻止跨站追踪器剖析此环境")
         XCTAssertEqual(banner.isolationDetail.stringValue, "独立数据沙盒 · 字体白名单隔离 · 代理断连阻断（Fail-Closed）")
         XCTAssertEqual(view.sectionTitles[.suggestions]?.stringValue, "建议")
         XCTAssertEqual(view.sectionTitles[.privacyReport]?.stringValue, "隐私报告")

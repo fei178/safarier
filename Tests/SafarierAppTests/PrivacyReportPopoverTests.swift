@@ -38,7 +38,7 @@ final class PrivacyReportPopoverTests: XCTestCase {
         XCTAssertTrue(labels.contains("隐私报告"))
         XCTAssertTrue(labels.contains("example.com"))
         XCTAssertTrue(labels.contains("当前环境：美区住宅环境"))
-        XCTAssertTrue(labels.contains("Safari 原生防指纹保护"))
+        XCTAssertTrue(labels.contains("起源浏览器原生防指纹保护"))
         XCTAssertTrue(labels.contains("独立网站数据沙盒"))
         XCTAssertTrue(labels.contains("出站代理通道"))
         XCTAssertTrue(labels.contains { $0.contains("系统字体白名单隔离") && $0.contains("区域时区引擎同步") })

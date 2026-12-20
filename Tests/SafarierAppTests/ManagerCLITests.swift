@@ -37,6 +37,27 @@ final class ManagerCLITests: XCTestCase {
         XCTAssertEqual(custom.identifier, "Asia/Bangkok")
     }
 
+    func testExtensionImportRejectsProfileOptionBeforeInstalling() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let previous = ProcessInfo.processInfo.environment["SAFARIER_HOME"]
+        setenv("SAFARIER_HOME", root.path, 1)
+        defer { if let previous { setenv("SAFARIER_HOME", previous, 1) } else { unsetenv("SAFARIER_HOME") } }
+        let workspace = SafarierWorkspace(root: root)
+        let source = root.appendingPathComponent("Example")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(#"{"manifest_version":3,"name":"Example","version":"1"}"#.utf8).write(to: source.appendingPathComponent("manifest.json"))
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", source.path, "--profile", UUID().uuidString]), 64)
+        XCTAssertTrue(try workspace.extensionRecords().isEmpty)
+        XCTAssertEqual(ManagerCLI.run(["ext", "add", source.path]), 0)
+        let record = try XCTUnwrap(workspace.extensionRecords().first)
+        XCTAssertFalse(record.isEnabled)
+        XCTAssertEqual(ManagerCLI.run(["ext", "list"]), 0)
+        XCTAssertEqual(ManagerCLI.run(["ext", "remove", record.name]), 0)
+        XCTAssertTrue(try workspace.extensionRecords().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.extensionResourceURL(for: record).path))
+    }
+
     func testCLIUpdatesAndClearsUpstreamAndProtectsReferences() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -95,13 +116,19 @@ final class ManagerCLITests: XCTestCase {
     }
 
     func testPrivateCredentialsFollowCLICloneUnbindAndDelete() throws {
+        try checkPrivateCredentials(revision: nil)
+        try checkPrivateCredentials(revision: UUID())
+    }
+
+    private func checkPrivateCredentials(revision: UUID?) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = SafarierWorkspace(root: root)
         let credentials = InMemoryCredentialStore()
-        let proxy = ProfileProxy(kind: .httpConnect, host: "proxy.example", port: 8080, username: "user")
+        var proxy = ProfileProxy(kind: .httpConnect, host: "proxy.example", port: 8080, username: "user")
+        proxy.passwordRevision = revision
         let profile = Profile(name: "Original", mode: .ephemeral, privateProxy: proxy)
-        let key = ProfileProxy.credentialKey(for: profile.id)
+        let key = proxy.credentialKey(for: profile.id)
         try workspace.profiles.insert(profile)
         try credentials.setPassword("test-password", forKey: key)
         try workspace.pendingCookieImports.stage(PendingCookieImport(raw: "a=b", targetDomain: "example.com"), for: profile.id)
@@ -109,7 +136,7 @@ final class ManagerCLITests: XCTestCase {
         let source = try ParsedArguments([profile.id.uuidString])
         XCTAssertEqual(try ManagerCLI.cloneProfile(workspace, source, credentials: credentials), 0)
         let copy = try XCTUnwrap(workspace.profiles.all().first { $0.id != profile.id })
-        let copyKey = ProfileProxy.credentialKey(for: copy.id)
+        let copyKey = try XCTUnwrap(copy.privateProxy?.credentialKey(for: copy.id))
         XCTAssertEqual(try credentials.password(forKey: copyKey), "test-password")
         XCTAssertNil(try workspace.pendingCookieImports.load(for: copy.id))
 

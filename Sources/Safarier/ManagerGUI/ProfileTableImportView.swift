@@ -11,6 +11,14 @@ struct ProfileTableImportView: View {
 
     var body: some View {
         ProfileFormSection {
+            Picker("导入方式", selection: $batch.fillExisting) {
+                Text("新建环境").tag(false)
+                Text("补全已有环境").tag(true)
+            }.pickerStyle(.segmented).fixedSize()
+            if batch.fillExisting {
+                Text("重新选择原表，按平台和账号匹配。填了名称或分组时也必须一致。只补缺失的账号、密码和 2FA 密钥，不新建环境，不改已有凭据和代理。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             VStack(spacing: 10) {
                 Image(systemName: "square.and.arrow.down").font(.title2)
                 Text("将表格文件拖到此处")
@@ -35,7 +43,12 @@ struct ProfileTableImportView: View {
             if let templateError { Text(templateError).foregroundStyle(.red) }
             if !batch.importRows.isEmpty {
                 let valid = batch.importRows.filter { $0.profile != nil }.count
-                Text(L10n.text("可创建 %lld 行，需修正 %lld 行。", valid, batch.importRows.count - valid))
+                if batch.fillExisting {
+                    let invalid = batch.importRows.filter { $0.error != nil }.count
+                    Text(L10n.text("可补全 %lld 行，无需补全 %lld 行，需修正 %lld 行。", valid, batch.importRows.count - valid - invalid, invalid))
+                } else {
+                    Text(L10n.text("可创建 %lld 行，需修正 %lld 行。", valid, batch.importRows.count - valid))
+                }
                 let skipped = Set(batch.importRows.flatMap(\.skipped))
                 if !skipped.isEmpty {
                     Text(L10n.text("以下列有值但不会导入：%@", ProfileImportTable.headers.filter(skipped.contains).joined(separator: ", ")))
@@ -45,27 +58,42 @@ struct ProfileTableImportView: View {
                     TableColumn("行号") { Text(String($0.number)) }.width(40)
                     TableColumn("名称", value: \.name)
                     TableColumn("分组") { Text($0.group.isEmpty ? L10n.text("未分组") : $0.group) }
-                    TableColumn("账号平台") { Text($0.profile?.accounts.first?.platform ?? "—") }
-                    TableColumn("用户账号") { Text($0.profile?.accounts.first?.username ?? "") }
-                    TableColumn("代理类型") { row in
-                        if let proxy = row.profile?.privateProxy { Text(DisplayText.proxyKind(proxy.kind)) }
+                    TableColumn("账号平台") { Text($0.account?.platform ?? "—") }
+                    TableColumn("用户账号") { Text(verbatim: $0.account?.username ?? "").privacySensitive() }
+                    TableColumn("密码") { secret($0.account?.password != nil, $0.account?.passwordReference, in: $0) }.width(58)
+                    TableColumn("2FA 密钥") { secret(false, $0.account?.twoFactorReference, in: $0) }.width(70)
+                    TableColumn(batch.fillExisting ? L10n.text("环境编号") : L10n.text("代理类型")) { row in
+                        if batch.fillExisting { Text(row.original.flatMap { model.profileNumbers[$0.id] }.map(String.init) ?? "—") }
+                        else if let proxy = row.profile?.privateProxy { Text(DisplayText.proxyKind(proxy.kind)) }
                         else if row.profile?.proxyID != nil { Text("已保存代理") }
                         else { Text(row.profile == nil ? "—" : L10n.text("直连")) }
                     }
                     TableColumn("状态") { row in
                         if let error = row.error { Text(error).foregroundStyle(.red).help(error) }
+                        else if row.profile == nil { Text("无需补全").foregroundStyle(.secondary) }
+                        else if batch.fillExisting { Text("待补全") }
                         else { Text("待创建") }
                     }
                 }.frame(minHeight: 180, idealHeight: min(360, CGFloat(batch.importRows.count) * 26 + 32))
             }
         } header: { Text("批量导入") } footer: {
-            Text("使用 XLSX 模板或粘贴带表头的 Excel 数据。平台密码、2FA 密钥和 Cookie 列会跳过。")
+            if batch.fillExisting {
+                Text("没有平台账号的环境需提供唯一匹配的环境名称。请核对环境编号，确认后再补全。")
+            } else {
+                    Text("可导入 XLSX 或粘贴带表头的表格。每行创建一个环境，平台（platform）填域名，账号（username）填登录名。密码保存到环境配置，2FA 密钥存入钥匙串。")
+            }
         }
+    }
+
+    private func secret(_ isPlainText: Bool, _ reference: UUID?, in row: ProfileImportRow) -> Text {
+        if isPlainText, row.error == nil { return Text(verbatim: "••••••") }
+        guard let reference, row.error == nil else { return Text(verbatim: "—") }
+        return row.accountSecrets[reference] == nil ? Text("保留") : Text(verbatim: "••••••")
     }
 
     private func read(_ source: BulkProfileCreation.TableSource) {
         templateError = nil
-        Task { await batch.read(source, proxies: model.proxies) }
+        Task { await batch.read(source, proxies: model.proxies, profiles: model.profiles, groups: model.organization.groups) }
     }
 
     private func selectFile() {
@@ -81,7 +109,7 @@ struct ProfileTableImportView: View {
         panel.nameFieldStringValue = L10n.text("环境导入模板.xlsx")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try ProfileExportTarget.writeWorkbook([ProfileImportTable.headers], sheetName: "user_list", to: url)
+            try ProfileExportTarget.writeWorkbook([ProfileImportTable.headers], sheetName: "user_list", textColumns: true, to: url)
             templateError = nil
         } catch { templateError = DisplayText.describe(error) }
     }

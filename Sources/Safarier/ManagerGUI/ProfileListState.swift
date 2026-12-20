@@ -36,7 +36,8 @@ enum ProfileListColumn: String, CaseIterable {
         case .name: return 136
         case .state, .mode: return 78
         case .group: return 100
-        case .outbound, .notes, .tags, .platform: return 125
+        case .outbound, .notes, .tags: return 125
+        case .platform: return 254
         case .created: return 105
         case .id: return 128
         }
@@ -131,6 +132,7 @@ struct ProfileListState {
             guard conditions.allSatisfy({ $0.matches(row) }) else { return false }
             return query.isEmpty || [row.text(for: .number), row.profile.name, row.profile.notes, row.groupName, row.text(for: .tags), row.id.uuidString, row.text(for: .platform), row.text(for: .outbound), row.outbound, row.outboundDetail]
                 .contains { $0.localizedCaseInsensitiveContains(query) }
+                || row.profile.accounts.contains { $0.username.localizedCaseInsensitiveContains(query) }
         }.sorted { lhs, rhs in
             let order: ComparisonResult
             if sortColumn == .created {

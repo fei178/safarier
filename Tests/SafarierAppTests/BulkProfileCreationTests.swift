@@ -39,13 +39,15 @@ final class BulkProfileCreationTests: XCTestCase {
         XCTAssertEqual(profiles.compactMap { model.profileNumbers[$0.id] }, Array(0..<1000))
         XCTAssertEqual(Set(profiles.map(\.id)).count, 1000)
         XCTAssertEqual(profiles.map(\.name), (0..<1000).map { "QA-\($0)" })
+        XCTAssertTrue(profiles.allSatisfy { $0.deviceModel.flatMap(MacDeviceModel.preset) != nil })
         XCTAssertTrue(profiles.allSatisfy { $0.mode == .ephemeral && $0.startupTabs.first?.isEnabled == false })
         XCTAssertEqual(Set(profiles.compactMap { $0.startupTabs.first?.id }).count, 1000)
         await batch.create(using: model)
         XCTAssertEqual(try workspace.profiles.all().count, 1000)
         let editor = batch.editor
         batch.reset()
-        XCTAssertTrue(editor.values.startupTabs.isEmpty)
+        XCTAssertEqual(editor.values.startupTabs.map(\.webURL), [ProfilePlatformAccount(platform: "amazon.com").defaultTab?.url])
+        XCTAssertTrue(editor.values.startupTabs.first?.isEnabled == true)
         XCTAssertEqual(batch.created, 0)
     }
 
@@ -94,6 +96,56 @@ final class BulkProfileCreationTests: XCTestCase {
             XCTAssertEqual(try credentials.password(forKey: ProfileProxy.credentialKey(for: profile.id)), "fixture-only")
         }
         XCTAssertFalse(try String(contentsOf: root.appendingPathComponent("profiles.json"), encoding: .utf8).contains("fixture-only"))
+    }
+
+    func testTablePasswordIsStoredPlaintextAnd2FAWriteRetriesOnlyFailedRow() async throws {
+        let credentials = FailSecondCredentialWrite()
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        let batch = model.bulkProfiles
+        batch.method = .table
+        await batch.read(.text("platform\tusername\tpassword\tfakey\nexample.org\tfirst\tfixture-one\tfactor-one\nexample.org\tsecond\tfixture-two\tfactor-two"), proxies: [])
+        let first = try XCTUnwrap(batch.importRows.first?.profile)
+        let second = try XCTUnwrap(batch.importRows.last?.profile)
+        let account = try XCTUnwrap(first.accounts.first)
+        let factorKey = ProfilePlatformAccount.credentialKey(for: try XCTUnwrap(account.twoFactorReference))
+        let secondFactor = ProfilePlatformAccount.credentialKey(for: try XCTUnwrap(second.accounts.first?.twoFactorReference))
+        XCTAssertEqual(account.password, "fixture-one")
+        XCTAssertNil(account.passwordReference)
+        await batch.importTable(using: model)
+        XCTAssertEqual(batch.failures.map(\.id), [second.id])
+        XCTAssertEqual(try workspace.profiles.record(id: first.id)?.accounts, [account])
+        XCTAssertNil(try workspace.profiles.record(id: second.id))
+        XCTAssertEqual(try credentials.password(forKey: factorKey), "factor-one")
+        XCTAssertNil(try credentials.password(forKey: secondFactor))
+
+        await batch.retry(using: model)
+        XCTAssertTrue(batch.failures.isEmpty)
+        XCTAssertEqual(try workspace.profiles.all().count, 2)
+        XCTAssertEqual(try workspace.profiles.record(id: first.id)?.accounts, [account])
+        XCTAssertEqual(try workspace.profiles.record(id: second.id)?.accounts.first?.password, "fixture-two")
+        XCTAssertEqual(try credentials.password(forKey: secondFactor), "factor-two")
+    }
+
+    func testFillExistingStoresPasswordInProfileAnd2FAInKeychain() async throws {
+        let credentials = InMemoryCredentialStore()
+        let profile = Profile(name: "Original", mode: .persistent, accounts: [.init(platform: "example.com", username: "sample")])
+        try workspace.profiles.insert(profile)
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        let original = try XCTUnwrap(model.profiles.first)
+        let batch = model.bulkProfiles
+        batch.method = .table
+        batch.fillExisting = true
+        await batch.read(.text("platform,username,password,fakey\nexample.com,sample,fixture-one,fixture-two"),
+                         proxies: [], profiles: model.profiles)
+        let row = try XCTUnwrap(batch.importRows.first)
+        XCTAssertEqual(row.accountSecrets.count, 1)
+        await batch.importTable(using: model)
+        XCTAssertTrue(batch.failures.isEmpty)
+        let saved = try XCTUnwrap(workspace.profiles.record(id: original.id))
+        XCTAssertEqual(saved.accounts.first?.password, "fixture-one")
+        for reference in row.accountSecrets.keys {
+            XCTAssertEqual(try credentials.password(forKey: ProfilePlatformAccount.credentialKey(for: reference)), "fixture-two")
+        }
     }
 
     func testRetryChecksThatSharedProxyStillExists() async throws {

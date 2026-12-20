@@ -4,6 +4,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 仅禁止当前进程为登录钥匙串弹窗，不改变钥匙串访问控制。
+FOUNDATION_EXPORT OSStatus SFRDisableLoginKeychainPrompts(void);
+
 /// 原生引擎桥接层的运行时字节解码；空输入或无效 UTF-8 返回空字符串。
 FOUNDATION_EXPORT NSString *SFRDecodeEngineSymbol(const uint8_t * _Nullable bytes, size_t count);
 
@@ -80,5 +83,10 @@ FOUNDATION_EXPORT SFRCallStatus SFRCallWithDataCompletion(id target, NSString *s
 
 /// `-(void)<selector>(void (^)(void))`。
 FOUNDATION_EXPORT SFRCallStatus SFRCallWithVoidCompletion(id target, NSString *selectorName, void (^completion)(void), NSString * _Nullable * _Nullable detail);
+
+/// 仅返回主文档目标的视口矩形，不取表单内容。未命中时返回 CGRectNull。
+FOUNDATION_EXPORT SFRCallStatus SFRRequestElementBounds(id target, id request, void (^completion)(SFRCallStatus, CGRect), NSString * _Nullable * _Nullable detail);
+/// WebKit 的同步 selectedRange 常为 NSNotFound；异步确认选区是否为空，不取内容。
+FOUNDATION_EXPORT SFRCallStatus SFRRequestEmptySelection(id target, void (^completion)(BOOL), NSString * _Nullable * _Nullable detail);
 
 NS_ASSUME_NONNULL_END

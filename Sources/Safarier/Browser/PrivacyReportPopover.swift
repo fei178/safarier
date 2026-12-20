@@ -47,7 +47,7 @@ enum PrivacyReportPopover {
 
         return [
             ProtectionItem(
-                title: L10n.text("Safari 原生防指纹保护"),
+                title: L10n.text("起源浏览器原生防指纹保护"),
                 detail: afpActive ? L10n.text("Canvas / WebGL / Audio 动态噪声已启用") : L10n.text("Canvas / WebGL / Audio 动态噪声（标准模式）"),
                 isActive: true
             ),

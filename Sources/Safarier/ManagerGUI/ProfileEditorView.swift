@@ -175,7 +175,7 @@ struct ProfileEditorView: View {
             }
             ProfileFormRow("备注") {
                 TextField("备注", text: $editor.values.notes, prompt: Text("可选"), axis: .vertical)
-                    .labelsHidden().lineLimit(2...4).focused($focusedField, equals: .notes)
+                    .labelsHidden().lineLimit(4...10).autocorrectionDisabled().focused($focusedField, equals: .notes)
             }.id(ProfileEditorField.notes)
         } header: { Text("基础设置") } footer: {
             Text(DisplayText.modeDetail(editor.values.mode) + (original == nil ? L10n.text("。") : L10n.text("。模式创建后不能更改。")))
@@ -187,7 +187,7 @@ struct ProfileEditorView: View {
         }
         ProfileProxySection(model: model, editor: editor, focusedField: $focusedField)
             .editorSection(.network)
-        ProfileAccountSection(accounts: $editor.values.accounts)
+        ProfileAccountSection(model: model, accounts: $editor.values.accounts)
             .id(ProfileEditorField.accounts).editorSection(.accounts)
 
         ProfileFormSection {
@@ -243,7 +243,7 @@ struct ProfileEditorView: View {
 
         ProfileFormSection {
             Picker("模拟机型", selection: $editor.values.deviceModel) {
-                Text("跟随系统（默认）").tag(String?.none)
+                Text("跟随系统").tag(String?.none)
                 ForEach(MacDeviceModel.categories, id: \.self) { category in
                     Section(L10n.text(category)) {
                         ForEach(MacDeviceModel.presets.filter { $0.category == category }) { preset in
@@ -253,6 +253,7 @@ struct ProfileEditorView: View {
                 }
             }
             .id(ProfileEditorField.device)
+            ProfileFormHelp(text: L10n.text("新建环境默认随机选取并保存机型；批量创建和导入时每条新环境独立随机。也可手动选择机型或跟随系统。"))
             fieldError(.device)
             if let preset = editor.values.deviceModel.flatMap(MacDeviceModel.preset) {
                 LabeledContent("芯片规格", value: DisplayText.hardware(preset))
@@ -275,13 +276,13 @@ struct ProfileEditorView: View {
             }
             Toggle(isOn: $editor.values.hideApplePayCardStatus) {
                 Text("隐藏 Apple Pay 银行卡状态")
-                Text("仅在 Safari 专有接口开启时生效。关闭银行卡状态查询以改善检测兼容性；不提供 Apple Pay 支付权限。修改后重启环境生效。")
+                Text("仅在起源浏览器接口开启时生效。关闭银行卡状态查询以改善检测兼容性；不提供 Apple Pay 支付权限。修改后重启环境生效。")
             }
             .disabled(!editor.values.spi.contains(.safariAPIs))
         } header: {
             Text("隐私与指纹保护")
         } footer: {
-            Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、Safari 专有接口与字体、按语言收窄字体已默认开启；配置代理或节点时默认一并关闭 WebRTC，防止 STUN 泄露真实 IP。")
+            Text("基于系统 WebKit 原生能力实现，不向网页注入任何篡改脚本。高级隐私保护、起源浏览器接口与字体、按语言收窄字体已默认开启；配置代理或节点时默认一并关闭 WebRTC，防止 STUN 泄露真实 IP。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

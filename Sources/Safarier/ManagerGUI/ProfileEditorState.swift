@@ -9,15 +9,21 @@ enum ProfileProxySource: Hashable {
 
 /// 新建与详情页共用的表单值；未完成或无效的输入只留在内存中。
 struct ProfileEditorValues: Equatable {
+    private let profileID: UUID
+    private let proxyPasswordRevision: UUID?
     var name: String
-    var accounts: [ProfileAccountDraft]
-    var accountSecrets: [UUID: String] {
-        var result: [UUID: String] = [:]
-        for draft in accounts {
-            if !draft.password.isEmpty { result[draft.newPasswordReference] = draft.password }
-            if !draft.twoFactor.isEmpty { result[draft.newTwoFactorReference] = draft.twoFactor }
+    var accounts: [ProfileAccountDraft] {
+        didSet {
+            // 只联动平台自动提供的页签，不改用户自填、暂停或删除的页签。
+            let previous = Profile.defaultTabs(for: oldValue.map(\.account), unassignedID: profileID)
+            let next = Profile.defaultTabs(for: accounts.map(\.account), unassignedID: profileID)
+            if previous != next, startupTabs == previous.map(StartupTabDraft.init) {
+                startupTabs = next.map(StartupTabDraft.init)
+            }
         }
-        return result
+    }
+    var accountSecrets: [UUID: String] {
+        accounts.reduce(into: [:]) { $1.addSecrets(to: &$0) }
     }
     var groupID: UUID?
     var tagIDs: [UUID]
@@ -54,6 +60,8 @@ struct ProfileEditorValues: Equatable {
     var bypassSystemProxy: Bool
 
     init(original: Profile?) {
+        profileID = original?.id ?? UUID()
+        proxyPasswordRevision = original?.privateProxy?.passwordRevision
         name = original?.name ?? ""
         accounts = (original?.accounts ?? []).map { ProfileAccountDraft(account: $0) }
         groupID = original?.groupID
@@ -67,7 +75,7 @@ struct ProfileEditorValues: Equatable {
             $0.followProxyTimeZone ? .proxy : $0.timeZoneIdentifier == nil ? .system : .custom
         } ?? .proxy
         timeZone = original?.timeZoneIdentifier ?? ""
-        startupTabs = original?.startupTabs.map(StartupTabDraft.init) ?? []
+        startupTabs = (original?.managerStartupTabs ?? Profile.defaultTabs(for: [], unassignedID: profileID)).map(StartupTabDraft.init)
         customJSON = original?.customOutboundJSON ?? CustomOutbound.defaultJSON
         switch original?.outbound {
         case .customSingbox:
@@ -98,7 +106,7 @@ struct ProfileEditorValues: Equatable {
         cookieDomain = ""
         subscriptionID = original?.subscriptionID
         nodeName = original?.nodeName
-        deviceModel = original?.deviceModel
+        deviceModel = original == nil ? MacDeviceModel.randomPreset().id : original?.deviceModel
         spi = original?.spi ?? ProfileEditorView.defaultSPI(for: .persistent, hasProxy: true)
         hideApplePayCardStatus = original?.hideApplePayCardStatus ?? true
         notes = original?.notes ?? ""
@@ -118,8 +126,19 @@ struct ProfileEditorValues: Equatable {
         }
         let username = proxyUsername.trimmingCharacters(in: .whitespacesAndNewlines)
         if !proxyPassword.isEmpty, username.isEmpty { throw ProxyManagementError.emptyUsername }
-        return ProfileProxy(kind: proxyKind, host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines),
-                            port: port, username: username.isEmpty ? nil : username)
+        var proxy = ProfileProxy(kind: proxyKind, host: proxyHost.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 port: port, username: username.isEmpty ? nil : username)
+        if copiedProxy == nil { proxy.passwordRevision = proxyPasswordRevision }
+        return proxy
+    }
+
+    /// 预览与保存用相同的代理来源；改过主机、协议、端口或用户名就不再回显旧密码。
+    func proxyPasswordKey(original: Profile?) -> String? {
+        guard outboundKind == .proxy, proxySource == .currentEnvironment,
+              let proxy = try? privateProxy(), proxy.username != nil else { return nil }
+        if let copiedProxy, copiedProxy.privateProxy == proxy { return copiedProxy.credentialKey }
+        guard let original, original.privateProxy == proxy else { return nil }
+        return proxy.credentialKey(for: original.id)
     }
 
     var proxyAddress: String? {
@@ -163,9 +182,14 @@ struct ProfileEditorValues: Equatable {
         }
     }
 
-    func profile(original: Profile?) throws -> Profile {
-        let tabs = try startupTabs.enumerated().map { try $0.element.validatedTab(at: $0.offset) }
+    func applyAccountsAndTabs(to profile: inout Profile) throws {
+        profile.accounts = try accounts.map { draft in
+            try draft.validated(original: profile.accounts.first { $0.id == draft.id })
+        }
+        profile.managerStartupTabs = try startupTabs.enumerated().map { try $0.element.validatedTab(at: $0.offset) }
+    }
 
+    func profile(original: Profile?) throws -> Profile {
         if outboundKind == .direct, languageSource == .proxy || timeZoneSource == .proxy {
             throw ProfileEditorError.field(languageSource == .proxy ? .languageSource : .timeZoneSource, L10n.text("「跟随代理」需要选择独立代理或订阅节点。"))
         }
@@ -173,7 +197,7 @@ struct ProfileEditorValues: Equatable {
             throw ProfileEditorError.field(issue.field, issue.message)
         }
 
-        var profile = original ?? Profile(name: name, mode: mode)
+        var profile = original ?? Profile(id: profileID, name: name, mode: mode)
         profile.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.followProxyLanguages = languageSource == .proxy
         profile.languages = languageSource != .custom ? [] : languages.split(separator: ",")
@@ -182,11 +206,10 @@ struct ProfileEditorValues: Equatable {
         profile.followProxyTimeZone = timeZoneSource == .proxy
         let zone = timeZone.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.timeZoneIdentifier = timeZoneSource != .custom || zone.isEmpty ? nil : zone
-        profile.startupTabs = tabs
+        try applyAccountsAndTabs(to: &profile)
         profile.setOutbound(try outbound())
         profile.groupID = groupID
         profile.tagIDs = tagIDs
-        profile.accounts = try accounts.map { try $0.validated() }
         profile.ipLookupService = ipLookupService
         profile.deviceModel = deviceModel
         profile.spi = spi

@@ -11,12 +11,12 @@ enum BrowserMenu {
     static func make() -> NSMenu {
         let main = NSMenu()
 
-        main.addItem(submenu("Safarier", [
-            item("隐藏 Safarier", #selector(NSApplication.hide(_:)), "h"),
+        main.addItem(submenu(L10n.applicationName, [
+            item("隐藏起源浏览器", #selector(NSApplication.hide(_:)), "h"),
             item("隐藏其他", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
             item("全部显示", #selector(NSApplication.unhideAllApplications(_:))),
             .separator(),
-            item("退出 Safarier", #selector(NSApplication.terminate(_:)), "q"),
+            item("退出起源浏览器", #selector(NSApplication.terminate(_:)), "q"),
         ]))
 
         main.addItem(submenu("文件", [
@@ -45,6 +45,8 @@ enum BrowserMenu {
             item("拷贝", #selector(NSText.copy(_:)), "c"),
             item("粘贴", #selector(NSText.paste(_:)), "v"),
             item("全选", #selector(NSText.selectAll(_:)), "a"),
+            .separator(),
+            item("自动填充账号与密码", #selector(BrowserActions.autofillLogin(_:)), "l", [.command, .shift]),
             .separator(),
             item("查找…", #selector(BrowserActions.showFind(_:)), "f"),
             item("查找下一个", #selector(BrowserActions.findNextMatch(_:)), "g"),
@@ -98,8 +100,8 @@ enum BrowserMenu {
             item("允许检查网页元素", #selector(BrowserActions.toggleInspectable(_:))),
             .separator(),
             item("拷贝环境诊断摘要", #selector(BrowserActions.copyDiagnostics(_:)), "d", [.command, .option, .shift]),
-            item("加载扩展…", #selector(BrowserActions.loadExtension(_:))),
-            item("管理已安装扩展…", #selector(BrowserActions.manageExtensions(_:))),
+            .separator(),
+            item("查看扩展…", #selector(BrowserActions.showExtensions(_:))),
         ]))
 
         let windowMenu = NSMenu(title: L10n.text("窗口"))
@@ -212,6 +214,7 @@ enum BrowserMenu {
     @objc optional func savePageAs(_ sender: Any?)
     @objc optional func exportPDF(_ sender: Any?)
     @objc optional func printPage(_ sender: Any?)
+    @objc optional func autofillLogin(_ sender: Any?)
     @objc optional func showFind(_ sender: Any?)
     @objc optional func findNextMatch(_ sender: Any?)
     @objc optional func findPreviousMatch(_ sender: Any?)
@@ -233,8 +236,7 @@ enum BrowserMenu {
     @objc optional func showPageSource(_ sender: Any?)
     @objc optional func toggleInspectable(_ sender: Any?)
     @objc optional func copyDiagnostics(_ sender: Any?)
-    @objc optional func loadExtension(_ sender: Any?)
-    @objc optional func manageExtensions(_ sender: Any?)
+    @objc optional func showExtensions(_ sender: Any?)
     @objc optional func cycleWindowsForward(_ sender: Any?)
     @objc optional func cycleWindowsBackward(_ sender: Any?)
     @objc optional func duplicateTab(_ sender: Any?)

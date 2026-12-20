@@ -117,9 +117,11 @@ struct ProxyEditorView: View {
                     if authenticated {
                         TextField("用户名", text: $username)
                             .autocorrectionDisabled()
-                        SecureField("密码", text: $password, prompt: Text(
-                            original?.username == nil ? L10n.text("请输入密码") : L10n.text("留空保留原密码")
-                        ))
+                        LabeledContent("密码") {
+                            let key = original?.username == nil ? nil : original?.credentialKey
+                            CredentialField(model: model, key: key, replacement: $password, prompt: "请输入密码")
+                                .id(key).id(model.proxyCredentialRevision).accessibilityLabel("代理密码")
+                        }
                     }
                 } footer: {
                     Text("密码保存在 macOS 钥匙串中。保存后可供多个环境选择；已运行的环境需要重启后才会使用新设置。")
@@ -345,7 +347,12 @@ struct ProxyDetailView: View {
                 LabeledContent("协议", value: DisplayText.proxyKind(proxy.kind))
                 LabeledContent("服务器", value: proxy.host)
                 LabeledContent("端口", value: String(proxy.port))
-                LabeledContent("认证", value: proxy.username.map { L10n.text("用户名：%@ · 密码保存在钥匙串", $0) } ?? L10n.text("无认证"))
+                if let username = proxy.username {
+                    LabeledContent("代理账号", value: username).textSelection(.enabled)
+                    LabeledContent("代理密码") { CredentialField(model: model, key: proxy.credentialKey).id(proxy.id).id(model.proxyCredentialRevision) }
+                } else {
+                    LabeledContent("认证", value: L10n.text("无认证"))
+                }
                 if proxy.upstream != nil {
                     LabeledContent("连接路径", value: model.connectionPath(proxy))
                 }

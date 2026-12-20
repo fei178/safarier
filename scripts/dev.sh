@@ -14,6 +14,7 @@ BIN="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)/Safarier"
 
 # 界面翻译和 App 一样放在主 Bundle 的 Resources 下：没打包时主 Bundle 就是可执行文件所在目录。
 BIN_DIR="$(dirname "$BIN")"
+swift scripts/make-icon.swift "$BIN_DIR/AppIcon.png"
 for lproj in Resources/*.lproj; do
   [ -d "$lproj" ] || continue
   rm -rf "$BIN_DIR/$(basename "$lproj")"

@@ -229,7 +229,8 @@ struct ProfileProxySection: View {
             } else {
                 if showLookupKey && editor.values.ipLookupService == .ipAPI {
                     ProxyFormRow("ip-api Pro 密钥") {
-                        SecureField("ip-api Pro 密钥", text: $lookupKey, prompt: Text("输入密钥后再次检查代理"))
+                        TextField("ip-api Pro 密钥", text: $lookupKey, prompt: Text("输入密钥后再次检查代理"))
+                            .privacySensitive().autocorrectionDisabled()
                             .textFieldStyle(.plain).proxyInput().frame(maxWidth: 350)
                     }
                 }
@@ -248,8 +249,9 @@ struct ProfileProxySection: View {
                 }.id(ProfileEditorField.username)
                 fieldError(.username)
                 ProxyFormRow("代理密码") {
-                    SecureField("代理密码", text: $editor.values.proxyPassword,
-                                prompt: Text(canReuseProxyPassword ? L10n.text("留空保留原密码") : L10n.text("可选")))
+                    let key = editor.values.proxyPasswordKey(original: original)
+                    CredentialField(model: model, key: key, replacement: $editor.values.proxyPassword, prompt: "可选")
+                        .id(key).id(model.proxyCredentialRevision).accessibilityLabel("代理密码")
                         .textFieldStyle(.plain).focused(focusedField, equals: .password)
                         .proxyInput().frame(maxWidth: 350)
                 }.id(ProfileEditorField.password)
@@ -320,11 +322,6 @@ struct ProfileProxySection: View {
         }.fixedSize()
     }
 
-    private var canReuseProxyPassword: Bool {
-        guard let proxy = try? editor.values.privateProxy(), proxy.username != nil else { return false }
-        return proxy == original?.privateProxy || editor.values.copiedProxy?.privateProxy == proxy
-    }
-
     @ViewBuilder private func proxyResult(_ state: ManagerModel.ProxyTestState?) -> some View {
         switch state {
         case .success(let result):
@@ -351,6 +348,10 @@ struct ProfileProxySection: View {
                 .foregroundStyle(.secondary)
         }
         if let proxy = editor.values.proxyID.flatMap(model.proxy) {
+            if let username = proxy.username {
+                ProxyFormRow("代理账号") { Text(verbatim: username).textSelection(.enabled) }
+                ProxyFormRow("代理密码") { CredentialField(model: model, key: proxy.credentialKey).id(proxy.id).id(model.proxyCredentialRevision) }
+            }
             if proxy.upstream != nil {
                 LabeledContent("连接路径", value: model.connectionPath(proxy))
             }

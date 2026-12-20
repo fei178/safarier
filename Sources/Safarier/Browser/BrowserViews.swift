@@ -118,7 +118,7 @@ final class StartPageView: NSView {
                 ?? (following ? L10n.text("语言和时区跟随代理出口") : L10n.text("语言和时区跟随系统"))
             let named: [(SPIFeatures, String)] = [
                 (.fingerprintingProtections, L10n.text("高级隐私保护")), (.engineTimeZone, L10n.text("引擎层时区")), (.disableWebRTC, L10n.text("关闭 WebRTC")),
-                (.safariAPIs, L10n.text("Safari 专有接口")), (.fontAllowlist, L10n.text("字体白名单")),
+                (.safariAPIs, L10n.text("起源浏览器接口")), (.fontAllowlist, L10n.text("字体白名单")),
             ]
             protections = named.filter { profile.spi.contains($0.0) }.map(\.1)
             advancedPrivacy = profile.spi.contains(.fingerprintingProtections)
@@ -284,7 +284,7 @@ final class StartPageView: NSView {
                 icon: .glyph(summary.name.first.map { String($0).uppercased() } ?? "?", accent),
                 title: summary.name,
                 subtitle: [summary.mode, summary.device].compactMap { $0 }.joined(separator: " · "),
-                source: L10n.text("来自 Safarier 环境护盾 ›")
+                source: L10n.text("来自起源浏览器环境护盾 ›")
             )
             let network = StartPageCard(icon: .symbol("network", .systemBlue), title: summary.outbound, subtitle: summary.region, source: L10n.text("点击检测出口 IP ›"))
             network.onClick = { [weak self] in self?.open(Self.exitIPCheckURL) }
@@ -691,7 +691,7 @@ final class StartPagePrivacyBanner: NSView {
     init(summary: StartPageView.Summary) {
         protectionValue = NSTextField(labelWithString: L10n.text("%lld 项原生保护", summary.protections.count))
         protectionDetail = NSTextField(wrappingLabelWithString: summary.advancedPrivacy
-            ? L10n.text("Safari 原生防指纹护盾已阻止跨站追踪器剖析此环境")
+            ? L10n.text("起源浏览器原生防指纹护盾已阻止跨站追踪器剖析此环境")
             : L10n.text("高级隐私保护没有开启，可以在环境设置里打开"))
         isolationValue = NSTextField(labelWithString: summary.isPrivate ? L10n.text("临时沙盒") : L10n.text("独立沙盒"))
         var isolation = [L10n.text("独立数据沙盒")]

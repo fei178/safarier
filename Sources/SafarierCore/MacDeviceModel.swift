@@ -179,6 +179,11 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
         presets.first { $0.id == id }
     }
 
+    /// Pick one stable preset for a newly created profile.
+    public static func randomPreset() -> MacDeviceModel {
+        presets.randomElement()!
+    }
+
     /// 网页读到的 navigator.hardwareConcurrency：WebKit 只会给 4 或 8（核数少于 8 报 4，否则 8），
     /// 见 WebKit Source/WebCore/page/NavigatorBase.cpp。所以这几款机型在真 Safari 里都是 8。
     public static func webVisibleCPUCores(hostCores: Int = ProcessInfo.processInfo.processorCount) -> Int {

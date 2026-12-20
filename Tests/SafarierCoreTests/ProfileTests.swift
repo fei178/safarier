@@ -2,6 +2,32 @@ import XCTest
 @testable import SafarierCore
 
 final class ProfileTests: XCTestCase {
+    func testAccountTOTPReadsStoredAuthenticatorURIWithoutChangingItsParameters() throws {
+        let uri = "otpauth://totp/Example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        let code = try XCTUnwrap(AccountTOTP(storedKey: uri + "&digits=6&period=30&algorithm=SHA1"))
+        let instant = Date(timeIntervalSince1970: 59)
+        XCTAssertEqual(code.value(at: instant).code, "287082")
+        XCTAssertEqual(AccountTOTP(storedKey: "gezd gnbv gy3t qojq gezd gnbv gy3t qojq")?.value(at: instant).code, "287082")
+        for extra in ["&digits=8", "&period=60", "&algorithm=other", "&secret=abcd"] {
+            XCTAssertNil(AccountTOTP(storedKey: uri + extra))
+        }
+        XCTAssertNil(AccountTOTP(storedKey: uri.replacingOccurrences(of: "/totp/", with: "/hotp/")))
+    }
+
+    func testAccountTOTPUsesRFC6238TimeStepsAndKeepsLeadingZeros() throws {
+        // RFC 6238 附录 B 的公开测试向量，取六位显示，允许分组空格、小写和可选填充。
+        let otp = try XCTUnwrap(AccountTOTP(base32: "gezd gnbv gy3t qojq GEZD GNBV GY3T QOJQ"))
+        let last = otp.value(at: Date(timeIntervalSince1970: 59.9))
+        XCTAssertEqual(last.code, "287082")
+        XCTAssertEqual(last.remaining, 1)
+        let next = otp.value(at: Date(timeIntervalSince1970: 60))
+        XCTAssertEqual(next.code, "359152")
+        XCTAssertEqual(next.remaining, 30)
+        XCTAssertEqual(otp.value(at: Date(timeIntervalSince1970: 1111111109)).code, "081804")
+        XCTAssertNotNil(AccountTOTP(base32: "MZXW6==="))
+        for invalid in ["", " ", "0A11", "AB", "A", "MZ=XW6", "MZXW6="] { XCTAssertNil(AccountTOTP(base32: invalid)) }
+    }
+
     func testValidProfilePasses() throws {
         let profile = Profile(
             name: "Work",
@@ -72,6 +98,21 @@ final class ProfileTests: XCTestCase {
         XCTAssertFalse(profile.followProxyLanguages)
         XCTAssertFalse(profile.followProxyTimeZone)
         XCTAssertFalse(profile.bypassSystemProxy)
+    }
+
+    func testAccountPasswordRoundTripsPlaintextAndLegacyReferenceStillDecodes() throws {
+        let account = ProfilePlatformAccount(platform: "example.org", username: "sample", password: "fixture-password")
+        let encoded = try JSONEncoder().encode(account)
+        let decoded = try JSONDecoder().decode(ProfilePlatformAccount.self, from: encoded)
+        XCTAssertEqual(decoded, account)
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("fixture-password"))
+
+        let legacy = """
+        {"id":"11111111-2222-3333-4444-555555555555","platform":"example.org","username":"sample","passwordReference":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","twoFactorReference":null}
+        """
+        let old = try JSONDecoder().decode(ProfilePlatformAccount.self, from: Data(legacy.utf8))
+        XCTAssertNil(old.password)
+        XCTAssertEqual(old.passwordReference, UUID(uuidString: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
     }
 
     func testApplePayCardStatusSettingRoundTripsAndClones() throws {

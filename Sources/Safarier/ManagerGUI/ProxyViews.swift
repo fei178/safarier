@@ -124,7 +124,7 @@ struct ProxyEditorView: View {
                         }
                     }
                 } footer: {
-                    Text("密码保存在 macOS 钥匙串中。保存后可供多个环境选择；已运行的环境需要重启后才会使用新设置。")
+                    Text("密码以普通文本保存在本机凭据文件。保存后可供多个环境选择；已运行的环境需要重启后才会使用新设置。")
                 }
                 upstreamSection.disabled(onSaved != nil)
             }

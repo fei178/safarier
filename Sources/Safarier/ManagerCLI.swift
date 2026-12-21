@@ -50,6 +50,7 @@ enum ManagerCLI {
     static func run(_ arguments: [String]) -> Int32 {
         do {
             let workspace = try SafarierWorkspace.default()
+            _ = try workspace.migrateLegacyCredentials()
             switch (arguments.first, arguments.dropFirst().first) {
             case ("profile", "list"): return try listProfiles(workspace)
             case ("profile", "create"): return try createProfile(workspace, try ParsedArguments(arguments.dropFirst(2), flags: ["--bypass-system-proxy"]))
@@ -172,12 +173,12 @@ enum ManagerCLI {
             guard let password = readLine(strippingNewline: true), !password.isEmpty else {
                 throw CLIError(L10n.text("没有从标准输入读到密码"))
             }
-            try KeychainCredentialStore().setPassword(password, forKey: proxy.credentialKey)
+            try workspace.credentialStore.setPassword(password, forKey: proxy.credentialKey)
         }
         do {
             try workspace.insertProxy(proxy)
         } catch {
-            try? KeychainCredentialStore().removePassword(forKey: proxy.credentialKey)
+            try? workspace.credentialStore.removePassword(forKey: proxy.credentialKey)
             throw error
         }
         print(proxy.id.uuidString)
@@ -194,7 +195,7 @@ enum ManagerCLI {
             let exits = records.filter { $0.upstream?.proxyID == id }
             guard exits.isEmpty else { throw CLIError("这些代理仍将它用作前置：\(exits.map(\.name).joined(separator: "、"))") }
         }
-        try KeychainCredentialStore().removePassword(forKey: removed.credentialKey)
+        try workspace.credentialStore.removePassword(forKey: removed.credentialKey)
         print(L10n.text("已删除代理 %@", removed.name))
         return 0
     }

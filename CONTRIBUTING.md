@@ -35,14 +35,14 @@ Capabilities that require runtime lookup belong in the Native Engine Bridge (`Sa
 
 - Each environment routes through its own `sing-box` process (subscription nodes) or `WKWebsiteDataStore.proxyConfigurations` (standalone SOCKS5 / HTTP CONNECT). If the proxy is down, the page fails to load. **Never fall back to a direct connection.**
 - Saved proxies with an upstream also use the environment's own `sing-box`: the exit's `detour` references the upstream and the default route uses only the exit, with no direct or fallback outbound. Only two hops are supported. Validate references on save, test and launch; never apply an unresolved chained `ProxySettings` directly to WebKit.
-- Passwords live in the Keychain. Helper processes get credentials through stdin (curl's `-K -`, with `F_SETNOSIGPIPE` on the pipe) or a `0600` config file. They never go into command-line arguments, logs or error messages.
+- Account passwords are stored as plain text in profile data; 2FA keys and proxy passwords live in the workspace `credentials.json` (directory `0700`, file `0600`), so viewing locally stored values does not prompt for Keychain authorization. Legacy Keychain values migrate automatically when macOS permits a non-interactive read; blocked legacy values do not trigger a dialog and cannot be silently recovered. Helper processes get credentials through stdin (curl's `-K -`, with `F_SETNOSIGPIPE` on the pipe) or a `0600` config file. They never go into command-line arguments, logs or error messages.
 - Tests and docs use `example.com` / `.invalid` hosts and RFC 5737 / 3849 addresses, never real nodes.
 
 ## 2. Project Structure
 
 | Module | Responsibility |
 |---|---|
-| `SafarierCore` | Models and storage: `Profile`, `ProxySettings`, `Subscription`, `MacDeviceModel` presets, SPI feature flags, Runner launch spec, profile locks, Keychain. Foundation only. |
+| `SafarierCore` | Models and storage: `Profile`, `ProxySettings`, `Subscription`, `MacDeviceModel` presets, SPI feature flags, Runner launch spec, profile locks, local credential files and license Keychain access. Foundation only. |
 | `SafarierNetwork` | Subscription parsing (SS / SS2022, VLESS / Reality, VMess, Trojan, AnyTLS, SOCKS), `sing-box` config and process lifecycle, follow-proxy GeoIP (`ProxyGeoResolver`). |
 | `SafarierWebKit` | `WKWebViewConfiguration` assembly: data stores, proxy, public privacy settings, `SPIPrivacyAdapter`, device and display simulation, font allowlist planner. |
 | `SafarierObjCSupport` | Native Engine Bridge: the boundary for selector and type checks, `@try`, swizzles, C-API bridges. |
@@ -54,7 +54,8 @@ Runtime data lives in `~/Library/Application Support/Safarier/`. Set `SAFARIER_H
 
 | Path | Contents |
 |---|---|
-| `profiles.json`, `proxies.json`, `subscriptions.json` | Metadata. Standalone proxy passwords are in Keychain; custom outbounds and subscription nodes may contain credentials. `profiles.json` and `proxies.json` use `0600` permissions. |
+| `profiles.json`, `proxies.json`, `subscriptions.json` | Metadata. Custom outbounds and subscription nodes may contain credentials. `profiles.json` and `proxies.json` use `0600` permissions. |
+| `credentials.json` | 2FA keys and standalone proxy passwords (plain JSON, file mode `0600`) |
 | `subscriptions-inline/<ID>.txt` | Node links pasted directly as a subscription (`0600`) |
 | `logs/<PROFILE_ID>.log` | Runner log: `[capability]`, `[spi]`, `[geo]`, `[load-error]` lines |
 | `locks/`, `sing-box/` | Per-environment lock files, and `sing-box` configs / pids while running |

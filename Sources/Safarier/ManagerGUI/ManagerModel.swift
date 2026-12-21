@@ -108,7 +108,7 @@ final class ManagerModel: ObservableObject {
     }
 
     let workspace: SafarierWorkspace
-    private let credentials: any CredentialStore
+    let credentialStore: any CredentialStore
     private let proxyTester: ProxyConnectionTester.Test
     private var proxyTestTasks: [UUID: Task<Void, Never>] = [:]
     @Published private(set) var proxyTests: [UUID: ProxyTestState] = [:]
@@ -167,12 +167,12 @@ final class ManagerModel: ObservableObject {
     private var activationObserver: NSObjectProtocol?
     private var profilesSyncObserver: NSObjectProtocol?
 
-    init(workspace: SafarierWorkspace, credentials: any CredentialStore = KeychainCredentialStore(),
+    init(workspace: SafarierWorkspace, credentials: (any CredentialStore)? = nil,
          proxyTester: @escaping ProxyConnectionTester.Test = { try await ProxyConnectionTester.check(proxy: $0, password: $1) },
          nodeTester: ProxyConnectionTester.NodeTest? = nil,
          nodeBatchTester: ProxyConnectionTester.NodeBatchTest? = nil) {
         self.workspace = workspace
-        self.credentials = credentials
+        self.credentialStore = credentials ?? workspace.credentialStore
         self.proxyTester = proxyTester
         if let nodeBatchTester { self.nodeBatchTester = nodeBatchTester }
         else if let nodeTester {
@@ -360,8 +360,8 @@ final class ManagerModel: ObservableObject {
         do {
             let records = try workspace.proxies.all()
             guard let current = records.first(where: { $0.id == proxy.id }) else { throw RepositoryError.notFound(proxy.id) }
-            let chain = try ProxyChainBuilder.resolve(current, in: workspace, credentials: credentials)
-            let password = chain == nil && current.username?.isEmpty == false ? try credentials.password(forKey: current.credentialKey) : nil
+            let chain = try ProxyChainBuilder.resolve(current, in: workspace, credentials: credentialStore)
+            let password = chain == nil && current.username?.isEmpty == false ? try credentialStore.password(forKey: current.credentialKey) : nil
             if chain == nil, current.username?.isEmpty == false, password == nil { throw ProxyConnectionError.missingPassword }
             let tester = proxyTester
             proxyTests[current.id] = .running
@@ -493,7 +493,7 @@ final class ManagerModel: ObservableObject {
         }
     }
 
-    /// 空密码表示保留已有密码；关闭认证才删除 Keychain 项。
+    /// 空密码表示保留已有密码；关闭认证时清除本机凭据。
     func saveProxyValidated(_ draft: ProxySettings, password: String?, isNew: Bool) async throws {
         var checked = draft
         if case .custom(let json) = draft.upstream {
@@ -546,7 +546,7 @@ final class ManagerModel: ObservableObject {
         guard let source = values.copiedProxy, source.privateProxy == (try values.privateProxy()) else { return nil }
         guard let current = try workspace.proxies.record(id: source.id), current.upstream == nil,
               current.privateProxy == source.privateProxy else { throw ProfileQuickEditError.fieldChanged }
-        guard let password = try credentials.password(forKey: current.credentialKey), !password.isEmpty else {
+        guard let password = try credentialStore.password(forKey: current.credentialKey), !password.isEmpty else {
             throw ProxyManagementError.missingPassword
         }
         return password
@@ -559,7 +559,7 @@ final class ManagerModel: ObservableObject {
         var password = password
         if proxy.username != nil, password == nil, let profileID,
            try workspace.profiles.record(id: profileID)?.privateProxy == proxy {
-            password = try credentials.password(forKey: proxy.credentialKey(for: profileID))
+            password = try credentialStore.password(forKey: proxy.credentialKey(for: profileID))
         }
         if proxy.username != nil, password?.isEmpty != false { throw ProxyManagementError.missingPassword }
         return try await ProxyConnectionTester.check(proxy: settings, password: proxy.username == nil ? nil : password,
@@ -572,7 +572,7 @@ final class ManagerModel: ObservableObject {
         guard users.isEmpty else { throw ProxyManagementError.inUse(users.map(\.name)) }
         let exits = try workspace.proxies(usingProxyID: proxy.id)
         guard exits.isEmpty else { throw ProxyManagementError.usedAsUpstream(exits.map(\.name)) }
-        let previous = try credentials.password(forKey: proxy.credentialKey)
+        let previous = try credentialStore.password(forKey: proxy.credentialKey)
         try withProxyPassword(nil, previous: previous, key: proxy.credentialKey) {
             // 初次检查后其它进程仍可能保存引用；必须在删除的同一把文件锁内重新检查。
             _ = try workspace.proxies.delete(id: proxy.id) { records in
@@ -600,9 +600,9 @@ final class ManagerModel: ObservableObject {
         try withProxyPassword(next, previous: previous, key: proxy?.credentialKey(for: id) ?? key) { try write(proxy) }
     }
 
-    /// 换签后旧项可能只允许旧版本读取。用户明确填写新密码时改用新钥匙串项，旧项保持原样。
+    /// 换签后旧项可能只允许旧版本读取。用户明确填写新密码时换成本机新凭据，旧项留待迁移或清理。
     private func proxyPasswordBeforeEdit(for key: String, replacement: String?, renew: () -> Void) throws -> String? {
-        do { return try credentials.password(forKey: key) }
+        do { return try credentialStore.password(forKey: key) }
         catch let error as CredentialStoreError where error.accessDenied && replacement?.isEmpty == false {
             renew()
             return nil
@@ -612,8 +612,8 @@ final class ManagerModel: ObservableObject {
     /// 元数据保存失败时恢复原凭据，不能留下“旧配置 + 新密码”。
     private func withProxyPassword(_ password: String?, previous: String?, key: String, write: () throws -> Void) throws {
         func set(_ value: String?) throws {
-            if let value { try credentials.setPassword(value, forKey: key) }
-            else { try credentials.removePassword(forKey: key) }
+            if let value { try credentialStore.setPassword(value, forKey: key) }
+            else { try credentialStore.removePassword(forKey: key) }
         }
         if password != previous { try set(password) }
         do {
@@ -908,7 +908,7 @@ final class ManagerModel: ObservableObject {
                 if creating != .init() || !profile.accounts.isEmpty || previousProfile?.accounts.isEmpty == false {
                     if !isNew, previousProfile == nil { throw RepositoryError.notFound(profile.id) }
                     try workspace.profiles.saveProfiles([profile], replacing: isNew ? nil : previousProfile, creating: creating,
-                                                      accountSecrets: accountSecrets, credentials: credentials)
+                                                      accountSecrets: accountSecrets, credentials: credentialStore)
                 } else if isNew {
                     try workspace.profiles.insert(profile)
                 } else {
@@ -926,13 +926,13 @@ final class ManagerModel: ObservableObject {
     }
 
     func credentialPreview(for key: String) async throws -> String? {
-        try await credentials.previewPassword(forKey: key)
+        try await credentialStore.previewPassword(forKey: key)
     }
 
     func migrateAccountPassword(_ password: String, profileID: UUID, accountID: UUID, reference: UUID) throws {
         guard !password.isEmpty else { return }
         var migrated = false
-        try workspace.profiles.mutate(id: profileID, credentials: credentials) { profile in
+        try workspace.profiles.mutate(id: profileID, credentials: credentialStore) { profile in
             guard let index = profile.accounts.firstIndex(where: { $0.id == accountID }),
                   profile.accounts[index].password == nil,
                   profile.accounts[index].passwordReference == reference else { return }
@@ -982,7 +982,7 @@ final class ManagerModel: ObservableObject {
         try values.applyAccountsAndTabs(to: &updated)
         guard updated != original else { return }
         defer { reload() }
-        try workspace.profiles.mutate(id: original.id, accountSecrets: values.accountSecrets, credentials: credentials) { latest in
+        try workspace.profiles.mutate(id: original.id, accountSecrets: values.accountSecrets, credentials: credentialStore) { latest in
             guard latest.accounts == original.accounts, latest.managerStartupTabs == original.managerStartupTabs else {
                 throw ProfileQuickEditError.fieldChanged
             }
@@ -1034,7 +1034,7 @@ final class ManagerModel: ObservableObject {
         let copy = profile.duplicated(name: name)
         do {
             let password = try profile.privateProxy.flatMap { proxy in
-                proxy.username == nil ? nil : try credentials.password(forKey: proxy.credentialKey(for: profile.id))
+                proxy.username == nil ? nil : try credentialStore.password(forKey: proxy.credentialKey(for: profile.id))
             }
             try save(copy, isNew: true, selectSavedProfile: false, privateProxyPassword: password)
             showProfileList(focusing: copy.id, newlyCreated: true)
@@ -1058,7 +1058,7 @@ final class ManagerModel: ObservableObject {
                     try await DataStoreManager().removePersistentData(for: profile.id)
                 }
                 try withPrivateProxyPassword(nil, for: profile.id, from: profile.privateProxy, to: nil) { _ in
-                    try workspace.profiles.delete(id: profile.id, credentials: credentials)
+                    try workspace.profiles.delete(id: profile.id, credentials: credentialStore)
                 }
                 workspace.removeRunnerArtifacts(for: profile.id)
                 reload()

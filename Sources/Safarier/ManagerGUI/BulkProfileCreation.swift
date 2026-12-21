@@ -205,7 +205,7 @@ final class BulkProfileCreation: ObservableObject {
                 } else {
                     try await Task.detached {
                         if additions == .init() { try repository.insert(contentsOf: batch) }
-                        else { try repository.saveProfiles(batch, creating: additions) }
+                        else { try repository.saveProfiles(batch, creating: additions, credentials: model.credentialStore) }
                     }.value
                 }
                 pendingOptions = .init()

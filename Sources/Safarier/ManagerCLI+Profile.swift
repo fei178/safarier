@@ -138,7 +138,8 @@ extension ManagerCLI {
 
     /// 只改给出的字段；`none` 清空可选字段。模式（persistent/ephemeral）不能改，数据目录跟着 id 走。
     static func updateProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
-                              credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
+                              credentials: (any CredentialStore)? = nil) throws -> Int32 {
+        let credentials = credentials ?? workspace.credentialStore
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard var profile = try workspace.profiles.record(id: id) else { throw CLIError(L10n.text("找不到 profile %@", id.uuidString)) }
         let enableBypass = args.flag("--bypass-system-proxy")
@@ -254,7 +255,8 @@ extension ManagerCLI {
 
     /// 复制环境：设置全部照抄、换新 ID；不复制网站数据。
     static func cloneProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
-                             credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
+                             credentials: (any CredentialStore)? = nil) throws -> Int32 {
+        let credentials = credentials ?? workspace.credentialStore
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard let source = try workspace.profiles.record(id: id) else { throw CLIError(L10n.text("找不到 profile %@", id.uuidString)) }
         let existing = Set(try workspace.profiles.all().map(\.name))
@@ -288,7 +290,8 @@ extension ManagerCLI {
     }
 
     static func deleteProfile(_ workspace: SafarierWorkspace, _ args: ParsedArguments,
-                              credentials: any CredentialStore = KeychainCredentialStore()) throws -> Int32 {
+                              credentials: (any CredentialStore)? = nil) throws -> Int32 {
+        let credentials = credentials ?? workspace.credentialStore
         let id = try args.positionalUUID(0, name: "PROFILE_ID")
         guard !workspace.isRunning(id) else {
             throw CLIError(L10n.text("profile %@ 正在运行，先关掉它的窗口", id.uuidString))

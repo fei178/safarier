@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-/// 凭据（代理密码等）存储抽象。绝不把密码写进元数据文件。
+/// 凭据存储抽象。账号、2FA 和代理密码与 profile/proxy 元数据分开保存。
 public protocol CredentialStore: Sendable {
     func password(forKey key: String) throws -> String?
     func setPassword(_ password: String, forKey key: String) throws
@@ -145,6 +145,46 @@ public struct KeychainCredentialStore: CredentialStore, InsertIfMissingCredentia
             query[kSecUseDataProtectionKeychain as String] = true
         }
         return query
+    }
+}
+
+/// Local app credentials stay readable in the manager and Runner without a per-read Keychain dialog.
+/// Existing Keychain values are copied on first read; new values go straight to the private workspace file.
+public struct WorkspaceCredentialStore: CredentialStore {
+    private let local: FileCredentialStore
+    private let legacy: any CredentialStore
+
+    public init(fileURL: URL) {
+        self.init(fileURL: fileURL, legacy: KeychainCredentialStore())
+    }
+
+    init(fileURL: URL, legacy: any CredentialStore) {
+        self.local = FileCredentialStore(fileURL: fileURL)
+        self.legacy = legacy
+    }
+
+    public func password(forKey key: String) throws -> String? {
+        let state = try local.storedState(forKey: key)
+        if state.isKnown { return state.password }
+        guard let password = try legacy.password(forKey: key) else { return nil }
+        _ = try local.cacheLegacyPasswordIfMissing(password, forKey: key)
+        return try local.password(forKey: key)
+    }
+
+    public func setPassword(_ password: String, forKey key: String) throws {
+        try local.setPassword(password, forKey: key)
+    }
+
+    public func removePassword(forKey key: String) throws {
+        try local.removePassword(forKey: key)
+        try? legacy.removePassword(forKey: key)
+    }
+
+    /// Copies an existing value only when the local file has no saved or removed entry.
+    func migrateLegacyCredential(forKey key: String) throws -> Bool {
+        let state = try local.storedState(forKey: key)
+        guard !state.isKnown, let password = try legacy.password(forKey: key) else { return false }
+        return try local.cacheLegacyPasswordIfMissing(password, forKey: key)
     }
 }
 

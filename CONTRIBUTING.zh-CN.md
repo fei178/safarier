@@ -35,14 +35,14 @@
 
 - 每个环境走自己的 `sing-box` 进程（订阅节点），或 `WKWebsiteDataStore.proxyConfigurations`（独立 SOCKS5 / HTTP CONNECT 代理）。代理断了页面就加载失败，**绝不退回直连**。
 - 配置前置的独立代理也经环境自己的 `sing-box`：最终出口的 `detour` 指向前置，默认路由只指向最终出口，不生成直连或故障切换出站。前置只支持一跳，引用缺失时必须报错。保存、测试和启动都需要校验完整链路；禁止直接把带前置的 `ProxySettings` 交给 WebKit。
-- 密码存在钥匙串里。辅助进程拿凭据只经标准输入（curl 的 `-K -`，管道设 `F_SETNOSIGPIPE`）或权限 `0600` 的配置文件，绝不出现在命令行参数、日志或错误信息里。
+- 账号密码以明文保存在环境资料；2FA 密钥和代理密码单独写入 workspace 的 `credentials.json`（目录 `0700`、文件 `0600`），查看本地值时不弹钥匙串授权框。旧钥匙串项只在系统允许非交互读取时自动迁移；被系统拦住的旧项不会弹窗，无法静默恢复，需重新录入。辅助进程拿凭据只经标准输入（curl 的 `-K -`，管道设 `F_SETNOSIGPIPE`）或权限 `0600` 的配置文件，绝不出现在命令行参数、日志或错误信息里。
 - 测试和文档只用 `example.com` / `.invalid` 域名和 RFC 5737 / 3849 的示例地址，不用真实节点。
 
 ## 2. 代码结构导览
 
 | 模块 | 负责什么 |
 |---|---|
-| `SafarierCore` | 数据模型与存储：`Profile`、`ProxySettings`、`Subscription`、`MacDeviceModel` 机型库、SPI 开关、Runner 启动参数、环境锁、钥匙串。只依赖 Foundation。 |
+| `SafarierCore` | 数据模型与存储：`Profile`、`ProxySettings`、`Subscription`、`MacDeviceModel` 机型库、SPI 开关、Runner 启动参数、环境锁、凭据文件和授权钥匙串适配。只依赖 Foundation。 |
 | `SafarierNetwork` | 订阅解析（SS / SS2022、VLESS / Reality、VMess、Trojan、AnyTLS、SOCKS），`sing-box` 配置生成与进程管理，跟随代理的 GeoIP（`ProxyGeoResolver`）。 |
 | `SafarierWebKit` | 组装 `WKWebViewConfiguration`：数据存储、代理、公开的隐私设置、`SPIPrivacyAdapter`、机型与屏幕模拟、字体白名单规划。 |
 | `SafarierObjCSupport` | 原生引擎桥接层：负责selector 与类型检查、`@try`、方法替换、C API 桥接。 |
@@ -54,7 +54,8 @@
 
 | 路径 | 内容 |
 |---|---|
-| `profiles.json`、`proxies.json`、`subscriptions.json` | 元数据。独立代理密码在钥匙串里；自定义出站和订阅节点可能包含凭据，其中 `profiles.json` 与 `proxies.json` 使用 `0600` 权限。 |
+| `profiles.json`、`proxies.json`、`subscriptions.json` | 元数据；自定义出站和订阅节点可能包含凭据，其中 `profiles.json` 与 `proxies.json` 使用 `0600` 权限。 |
+| `credentials.json` | 2FA 密钥、独立代理密码（普通 JSON，文件权限 `0600`） |
 | `subscriptions-inline/<ID>.txt` | 直接粘贴当作订阅的节点链接（权限 `0600`） |
 | `logs/<PROFILE_ID>.log` | Runner 日志：`[capability]`、`[spi]`、`[geo]`、`[load-error]` 等行 |
 | `locks/`、`sing-box/` | 每个环境的锁文件，以及运行中 `sing-box` 的配置和 pid |

@@ -200,14 +200,14 @@ struct WebsiteLoginsPopover: View {
                 Text("只有一个匹配账号时，打开登录页会自动填充，不会自动提交。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-        }.padding(16).frame(width: 344).fixedSize().privacySensitive()
+        }.padding(16).frame(width: 344).fixedSize()
     }
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("用户名", text: $username).autocorrectionDisabled().disabled(editing?.username.isEmpty == false)
-            SecureField("密码", text: $password)
-            Text("保存到当前环境的「账号平台」。密码存入钥匙串，关闭环境后仍保留。")
+            TextField("密码", text: $password).autocorrectionDisabled()
+            Text("保存到当前环境的「账号平台」，密码以明文保存在环境资料中。关闭环境后仍保留。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let error {
                 Text(verbatim: error).foregroundStyle(.red).font(.callout).fixedSize(horizontal: false, vertical: true)

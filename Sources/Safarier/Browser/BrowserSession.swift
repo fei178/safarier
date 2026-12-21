@@ -71,12 +71,12 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
         workspace: SafarierWorkspace? = nil,
         history: BrowsingHistoryStore? = nil,
         preferences: UserDefaults = .standard,
-        loginCredentials: any CredentialStore = KeychainCredentialStore()
+        loginCredentials: (any CredentialStore)? = nil
     ) {
         self.profile = profile
         let workspace = workspace ?? (try! SafarierWorkspace.default())
         self.workspace = workspace
-        self.loginCredentials = loginCredentials
+        self.loginCredentials = loginCredentials ?? workspace.credentialStore
         self.history = history ?? BrowsingHistoryStore.store(for: profile, in: workspace)
         self.preferences = preferences
         self.outboundDescription = outboundDescription
@@ -848,6 +848,12 @@ extension BrowserSession: WKWebExtensionControllerDelegate {
         guard let key = NSApp.keyWindow else { return nil }
         return extensionWindow(for: key)
     }
+
+    func webExtensionController(_ controller: WKWebExtensionController, openNewTabUsing configuration: WKWebExtension.TabConfiguration, for context: WKWebExtensionContext, completionHandler: @escaping (any WKWebExtensionTab?, (any Error)?) -> Void) {
+        let host = (configuration.window as? BrowserExtensionWindow)?.selectedController
+        let tab = openTab(in: host, url: configuration.url, background: !configuration.shouldBeActive)
+        completionHandler(tab, nil)
+    }
 }
 
 @MainActor
@@ -869,6 +875,12 @@ private final class BrowserExtensionWindow: NSObject {
         guard let anchor else { return [] }
         let windows = anchor.tabGroup?.windows ?? [anchor]
         return windows.compactMap { window in session.openControllers.first { $0.window === window } }
+    }
+
+    fileprivate var selectedController: BrowserWindowController? {
+        guard let anchor else { return nil }
+        let selected = anchor.tabGroup?.selectedWindow ?? anchor
+        return tabs.first { $0.window === selected } ?? tabs.first
     }
 
 }
@@ -895,6 +907,16 @@ extension BrowserWindowController: WKWebExtensionTab {
     func webView(for context: WKWebExtensionContext) -> WKWebView? {
         guard webView.configuration.webExtensionController === context.webExtensionController else { return nil }
         return webView
+    }
+
+    func activate(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        window.makeKeyAndOrderFront(nil)
+        completionHandler(nil)
+    }
+
+    func close(for context: WKWebExtensionContext, completionHandler: @escaping (Error?) -> Void) {
+        window.performClose(nil)
+        completionHandler(nil)
     }
 }
 

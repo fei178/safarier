@@ -273,13 +273,13 @@ final class WebExtensionSupportTests: XCTestCase {
         let workspace = try makeWorkspace()
         let record = try importPopup(in: workspace)
         let manifest = workspace.extensionResourceURL(for: record).appendingPathComponent("manifest.json")
-        let json = #"{"manifest_version":3,"name":"Example","description":"Local settings","version":"1.0","permissions":["storage","cookies","tabs"],"host_permissions":["https://example.com/*"],"action":{"default_popup":"panel.html"}}"#
+        let json = #"{"manifest_version":3,"name":"Example","description":"Local settings","version":"1.0","permissions":["storage","cookies","scripting","tabs"],"host_permissions":["https://example.com/*"],"action":{"default_popup":"panel.html"}}"#
         try Data(json.utf8).write(to: manifest)
         let runtime = try makeRuntime(in: workspace)
         await runtime.load(record)
         defer { runtime.unload(record) }
         let context = try XCTUnwrap(runtime.controller.extensionContexts.first)
-        XCTAssertEqual(context.currentPermissions, [.storage, .cookies])
+        XCTAssertEqual(context.currentPermissions, [.storage, .cookies, .scripting, .tabs])
         let pattern = try XCTUnwrap(context.currentPermissionMatchPatterns.first)
         XCTAssertEqual(pattern.string, "https://example.com/*")
         XCTAssertTrue(context.openTabs.isEmpty)

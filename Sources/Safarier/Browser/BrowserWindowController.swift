@@ -640,7 +640,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         }
         guard field == .password else { throw WebsiteLoginError.focus }
         let password = try await account.resolvedPassword(in: session.loginCredentials)
-        // 钥匙串返回时可能已经切换标签、修改账号或跳转。仅向仍聚焦的登录密码框输入。
+        // 凭据读取结束时可能已经切换标签、修改账号或跳转。仅向仍聚焦的登录密码框输入。
         try verifyPage()
         guard try session.websiteLogins(for: host).contains(account), try await target() == .password else { throw WebsiteLoginError.changed }
         try await insert(password, into: .password)

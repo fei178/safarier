@@ -122,8 +122,8 @@ public final class WebExtensionRuntime: WebExtensionRuntimeProtocol {
                 context.isInspectable = false
                 // 临时环境使用非持久数据存储；启用的扩展须获准访问该私密会话才能注入内容脚本。
                 context.hasAccessToPrivateData = !self.controller.configuration.defaultWebsiteDataStore.isPersistent
-                // 启用扩展的环境同时启用其清单站点权限，以及浏览器支持的基础存储和 Cookie API。
-                for permission in [WKWebExtension.Permission.storage, .cookies]
+                // 启用扩展的环境同时启用其清单站点权限，以及浏览器自动执行的 API 权限（存储、Cookie、脚本注入、标签页）。
+                for permission in [WKWebExtension.Permission.storage, .cookies, .scripting, .tabs]
                     where webExtension.requestedPermissions.contains(permission) {
                     context.setPermissionStatus(.grantedExplicitly, for: permission)
                 }

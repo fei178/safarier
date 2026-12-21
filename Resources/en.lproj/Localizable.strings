@@ -210,8 +210,7 @@
 "删除代理…" = "Delete Proxy…";
 "删除代理「%@」？" = "Delete Proxy “%@”?";
 "删除代理失败" = "Couldn't Delete Proxy";
-"删除代理配置及钥匙串中的密码。被环境使用的代理不能删除。" = "Deletes the proxy configuration and its password from the Keychain. A proxy in use by a profile can't be deleted.";
-"删除代理配置及钥匙串中的密码。被环境或其他代理引用的代理不能删除。" = "Deletes the proxy configuration and its Keychain password. A proxy referenced by an environment or another proxy cannot be deleted.";
+"删除代理配置及本机保存的密码。被环境或其他代理引用的代理不能删除。" = "Deletes the proxy configuration and its locally stored password. A proxy referenced by a profile or another proxy cannot be deleted.";
 "删除并清除网站数据" = "Delete and Clear Website Data";
 "删除此收藏" = "Delete Favorite";
 "删除环境…" = "Delete Profile…";
@@ -300,7 +299,7 @@
 "完成" = "Done";
 "实际大小" = "Actual Size";
 "密码" = "Password";
-"密码保存在 macOS 钥匙串中。保存后可供多个环境选择；已运行的环境需要重启后才会使用新设置。" = "The password is stored in the macOS Keychain. Once saved, any profile can select this proxy; running profiles pick up the new settings after a restart.";
+"密码以普通文本保存在本机凭据文件。保存后可供多个环境选择；已运行的环境需要重启后才会使用新设置。" = "The password is stored as plain text in a local credential file. Any profile can select this proxy; running profiles pick up the new settings after a restart.";
 "导入 %lld 个节点。" = "Imported %lld nodes.";
 "导入 %lld 个节点；跳过 %lld 个暂不支持的节点（%@）。" = "Imported %lld nodes; skipped %lld unsupported nodes (%@).";
 "导出为 PDF…" = "Export as PDF…";
@@ -536,7 +535,7 @@
 "用作前置" = "Used as Upstream";
 "用户名" = "Username";
 "用户名和密码认证" = "Username and Password Authentication";
-"用户名：%@ · 密码保存在钥匙串" = "Username: %@ · Password stored in Keychain";
+"用户名：%@ · 密码保存在本机凭据文件" = "Username: %@ · Password stored in the local credential file";
 "用法：\n  safarier profile list\n  safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]\n  safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]\n  safarier profile clone PROFILE_ID [--name NAME]\n  safarier profile delete PROFILE_ID [--purge-data]\n  safarier proxy list\n  safarier proxy add --name NAME --kind socks5|httpConnect --host HOST --port PORT [--username USER] [--password-stdin] [--upstream-proxy ID | --upstream-sub ID --upstream-node NAME | --upstream-json-file PATH]\n  safarier proxy update PROXY_ID [--upstream-proxy ID|none | --upstream-sub ID --upstream-node NAME | --upstream-json-file PATH]\n  safarier proxy delete PROXY_ID\n  safarier sub add --name NAME --url URL|节点链接|-\n  safarier sub list\n  safarier sub update [SUBSCRIPTION_ID]\n  safarier sub nodes SUBSCRIPTION_ID\n  safarier device list\n  safarier ext list\n  safarier ext add PATH\n  safarier ext remove NAME\n  safarier launch PROFILE_ID [--url URL] [--spi LIST] [--background]\n  safarier probe PROFILE_ID [--url URL] [--spi LIST]\n--sub/--node：出站走订阅里的节点（按节点名匹配，名字带空格时加引号）；启动时自动起 sing-box 转成本地 SOCKS5。\n       和 --proxy 二选一：设了一个就清掉另一个。\n--lang/--tz：proxy（或 auto）= 跟随代理，每次启动按代理出口 IP 的国家自动设置；\n       --lang timezone（兼容 system / none）= 按生效时区匹配；--tz system（或 none）= 跟随系统时区。\n       其它值是语言标签（逗号分隔）或时区标识。未自定义语言时优先匹配生效时区，无地区时区时跟随系统。\n--device：模拟机型（见 device list），决定浏览窗口的默认视口尺寸、比例和屏幕色域 / HDR。\n--spi：系统 WebKit 原生隐私能力。afp=高级隐私保护（反指纹），tz=引擎层时区同步，webrtc=关闭 WebRTC，\n       safari=打开起源浏览器接口（ApplePaySession、PushManager、navigator.mediaDevices），并关闭用户安装字体，\n       webgpu=打开 WebGPU（macOS 15 上默认关闭），\n       fontlist=按环境语言过滤内置与下载的中日韩专用字体（如英文环境隐藏宋体、冬青黑体、苹方），保留通用字体回退。\n       新建环境默认 default（afp,tz,safari,fontlist）；all 是全部六项。launch/probe 上的 --spi 只覆盖这一次运行。\nsub add --url：订阅网址（http / https / file），或直接给节点链接（ss:// ss2022:// vless:// vmess:// trojan:// anytls:// socks://，\n       多条用换行分隔，也可以是 Base64；- 表示从标准输入读）。直接给的链接保存在元数据目录的 subscriptions-inline/ 里，\n       sub update 时重新读它。订阅里 hysteria2 等暂不支持的协议会跳过，其余节点照常导入。\nprofile clone：复制全部设置到新环境（新 ID，不复制 Cookie 等网站数据），默认名字加「副本」。\n前置连接：本机 → 前置代理/节点 → 当前代理 → 网站。仅支持两跳；--upstream-proxy none 清除前置。\n       自定义前置从文件读取单个 sing-box 出站 JSON，避免认证信息出现在命令行参数中。\n环境变量 SAFARIER_HOME 可覆盖元数据目录（默认 ~/Library/Application Support/Safarier）。" = "Usage:\n  safarier profile list\n  safarier profile create --name NAME [--mode persistent|ephemeral] [--lang proxy|timezone|en-US,en] [--tz proxy|system|America/Los_Angeles] [--url https://example.com] [--proxy PROXY_ID | --sub SUBSCRIPTION_ID --node NODE_NAME] [--device MODEL] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]\n  safarier profile update PROFILE_ID [--name NAME] [--lang proxy|timezone|en-US,en] [--tz proxy|system|ZONE] [--url URL|none] [--proxy PROXY_ID|none | --sub SUBSCRIPTION_ID --node NODE_NAME | --node none] [--device MODEL|none] [--notes TEXT] [--spi default|none|all|afp,tz,webrtc,safari,webgpu,fontlist]\n  safarier profile clone PROFILE_ID [--name NAME]\n  safarier profile delete PROFILE_ID [--purge-data]\n  safarier proxy list\n  safarier proxy add --name NAME --kind socks5|httpConnect --host HOST --port PORT [--username USER] [--password-stdin] [--upstream-proxy ID | --upstream-sub ID --upstream-node NAME | --upstream-json-file PATH]\n  safarier proxy update PROXY_ID [--upstream-proxy ID|none | --upstream-sub ID --upstream-node NAME | --upstream-json-file PATH]\n  safarier proxy delete PROXY_ID\n  safarier sub add --name NAME --url URL|NODE_LINK|-\n  safarier sub list\n  safarier sub update [SUBSCRIPTION_ID]\n  safarier sub nodes SUBSCRIPTION_ID\n  safarier device list\n  safarier ext list\n  safarier ext add PATH\n  safarier ext remove NAME\n  safarier launch PROFILE_ID [--url URL] [--spi LIST] [--background]\n  safarier probe PROFILE_ID [--url URL] [--spi LIST]\n--sub/--node: outbound goes through a node in the subscription (matched by node name; quote names that contain spaces); sing-box is started automatically at launch and exposed as a local SOCKS5 proxy.\n       Mutually exclusive with --proxy: setting one clears the other.\n--lang/--tz: proxy (or auto) = follow the proxy, set on every launch from the country of the proxy exit IP;\n       --lang timezone (also system / none) = match the effective time zone; --tz system (or none) = follow the system time zone.\n       any other value is a comma-separated list of language tags or a time zone identifier. Unless languages are customized, match the effective time zone first, then follow the system when no regional time zone is available.\n--device: simulated device model (see device list); sets the browser window's default viewport size, scale, and color gamut / HDR.\n--spi: native WebKit privacy features. afp=Advanced Privacy Protection (anti-fingerprinting), tz=engine-level time zone sync, webrtc=disable WebRTC,\n       safari=enable Qiyuan interfaces (ApplePaySession, PushManager, navigator.mediaDevices) and disable user-installed fonts,\n       webgpu=enable WebGPU (off by default on macOS 15),\n       fontlist=filter built-in and downloaded CJK-specific fonts by profile language (e.g. hide Songti, Hiragino Sans GB and PingFang in English profiles), while retaining general font fallback.\n       New profiles default to default (afp,tz,safari,fontlist); all means all six. --spi on launch/probe overrides just this run.\nsub add --url: subscription URL (http / https / file), or inline node links (ss:// ss2022:// vless:// vmess:// trojan:// anytls:// socks://,\n       multiple links separated by newlines; Base64 also accepted; - reads from standard input). Inline links are stored in subscriptions-inline/\n       in the metadata directory and re-read on sub update. Protocols a subscription does not support yet (e.g. hysteria2) are skipped; other nodes import as usual.\nprofile clone: copy all settings into a new profile (new ID; site data such as cookies is not copied); the default name gets a “copy” suffix.\nupstream: this Mac → upstream proxy/node → this proxy → website. Two hops only; --upstream-proxy none clears the upstream.\n       A custom upstream is read from a file containing one sing-box outbound JSON object, so credentials never appear in command-line arguments.\nThe SAFARIER_HOME environment variable overrides the metadata directory (default ~/Library/Application Support/Safarier).";
 "电话号码识别" = "Phone number detection";
 "留空保留原密码" = "Leave blank to keep current password";
@@ -839,7 +838,7 @@
 "当前环境" = "This Profile";
 "主机名或 IP，也可粘贴完整代理连接" = "Hostname or IP, or paste a full proxy connection string";
 "检查代理" = "Check Proxy";
-"密码保存在钥匙串中。代理配置仅供当前环境使用。" = "The password is stored in Keychain. This proxy is used only by this profile.";
+"密码以普通文本保存在本机凭据文件。代理配置仅供当前环境使用。" = "The password is stored as plain text in the local credential file. This proxy is used only by this profile.";
 "还没有已保存的代理。可切换到「当前环境」直接填写代理连接。" = "No saved proxies yet. Switch to “This Profile” to enter a proxy connection directly.";
 "可直接为当前环境填写 HTTP CONNECT 或 SOCKS5 代理，也可以选择已保存的代理。修改后需重启环境。" = "Enter an HTTP CONNECT or SOCKS5 proxy for this profile, or choose a saved proxy. Restart the profile after changes.";
 "导入 Cookie" = "Import Cookies";
@@ -1170,7 +1169,7 @@
 "以下列有值但不会导入：%@" = "Populated columns omitted from this import: %@";
 "行号" = "Row";
 "待创建" = "Ready";
-"可导入 XLSX 或粘贴带表头的表格。每行创建一个环境，平台（platform）填域名，账号（username）填登录名。密码保存到环境配置，2FA 密钥存入钥匙串。" = "Import an XLSX file or paste a table with headers. Each row creates a profile. Enter the domain in platform and the login name in username. Passwords are saved in the profile data, and 2FA keys are saved in Keychain.";
+"可导入 XLSX 或粘贴带表头的表格。每行创建一个环境，平台（platform）填域名，账号（username）填登录名。密码保存到环境资料，2FA 密钥保存在本机凭据文件。" = "Import an XLSX file or paste a table with headers. Each row creates a profile. Enter the domain in platform and the login name in username. Passwords are saved in profile data and 2FA keys in the local credential file.";
 "创建有效行（%lld）" = "Create valid rows (%lld)";
 "环境导入模板.xlsx" = "Profile import template.xlsx";
 "环境信息" = "Profile information";
@@ -1196,7 +1195,7 @@
 "2FA验证码 %lld" = "2FA code %lld";
 "未设置密钥" = "No key set";
 "请检查 Base32 密钥或 6 位、30 秒的 TOTP 配置链接。" = "Check your Base32 key or 6-digit, 30-second TOTP setup link.";
-"无法从钥匙串读取 2FA 密钥。" = "Unable to read the 2FA key from Keychain.";
+"无法读取 2FA 密钥。" = "Unable to read the 2FA key.";
 "内核版本" = "Engine version";
 "操作系统" = "Operating system";
 "User Agent 后缀" = "User Agent suffix";
@@ -1278,7 +1277,7 @@
 "请先点网页上的账号或登录密码框，再按 ⇧⌘L。" = "Click the username or sign-in password field, then press ⇧⌘L.";
 "网页或账号已变更，请重新选择。" = "The page or account changed. Select the account again.";
 "只有一个匹配账号时，打开登录页会自动填充，不会自动提交。" = "If one account matches, the sign-in page fills automatically without submitting the form.";
-"保存到当前环境的「账号平台」。密码存入钥匙串，关闭环境后仍保留。" = "Save to Account Platforms in this profile. The password stays in Keychain after you close the profile.";
+"保存到当前环境的「账号平台」，密码以明文保存在环境资料中。关闭环境后仍保留。" = "Save to Account Platforms in this profile. The password is stored as plain text in profile data and remains after you close the profile.";
 "请在加载完成的安全 HTTPS 网页上使用账号与密码。" = "Open a secure HTTPS page and wait for it to finish loading to use Accounts and Passwords.";
 "已保存到当前环境的账号平台。" = "Saved to Account Platforms in this profile.";
 "打开匹配的登录页时会自动填充账号。启动页签修改在下次启动时生效。" = "Saved accounts fill automatically on matching sign-in pages. Startup tab changes take effect on the next launch.";

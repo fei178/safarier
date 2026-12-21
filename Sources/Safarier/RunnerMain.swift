@@ -79,7 +79,7 @@ enum RunnerMain {
                     proxyType = DisplayText.proxyKind(saved.kind)
                     outbound = ["kind": "proxy", "name": saved.name]
                     outboundDescription = L10n.text("代理「%@」（%@ %@:%lld）", saved.name, saved.kind.rawValue, saved.host, saved.port)
-                    if let chain = try ProxyChainBuilder.resolve(saved, in: workspace, credentials: KeychainCredentialStore()) {
+                    if let chain = try ProxyChainBuilder.resolve(saved, in: workspace, credentials: workspace.credentialStore) {
                         let local = try startSingbox(profileID: profile.id, workspace: workspace) {
                             try $0.start(profileID: profile.id, chain: chain)
                         }
@@ -126,7 +126,7 @@ enum RunnerMain {
                 }
             }
 
-            let startup = try startupCredentials(profile: effectiveProfile, proxy: proxy, source: KeychainCredentialStore())
+            let startup = try startupCredentials(profile: effectiveProfile, proxy: proxy, source: workspace.credentialStore)
 
             // 原生引擎接口只在 profile（或本次 --spi）显式开启时才碰；公开适配器先写结论，SPI 适配器再覆盖。
             var spiFeatures = spec.spiOverride ?? profile.spi

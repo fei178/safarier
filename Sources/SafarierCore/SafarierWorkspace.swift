@@ -8,6 +8,42 @@ public struct SafarierWorkspace: Sendable {
         self.root = root
     }
 
+    /// Credentials shared by the manager, CLI and per-profile Runner processes.
+    public var credentialStore: WorkspaceCredentialStore {
+        WorkspaceCredentialStore(fileURL: root.appendingPathComponent("credentials.json"))
+    }
+
+    /// Copies readable legacy Keychain values into the local credential file without presenting UI.
+    /// Items blocked by macOS are left untouched and can be replaced by entering a new value.
+    @discardableResult
+    public func migrateLegacyCredentials() throws -> (migrated: Int, unavailable: Int) {
+        var keys = Set<String>()
+        for profile in try profiles.all() {
+            if let proxy = profile.privateProxy, proxy.username != nil {
+                keys.insert(proxy.credentialKey(for: profile.id))
+            }
+            for account in profile.accounts {
+                if let reference = account.passwordReference { keys.insert(ProfilePlatformAccount.credentialKey(for: reference)) }
+                if let reference = account.twoFactorReference { keys.insert(ProfilePlatformAccount.credentialKey(for: reference)) }
+            }
+        }
+        for proxy in try proxies.all() where proxy.username != nil {
+            keys.insert(proxy.credentialKey)
+        }
+
+        let store = credentialStore
+        var migrated = 0
+        var unavailable = 0
+        for key in keys {
+            do {
+                if try store.migrateLegacyCredential(forKey: key) { migrated += 1 }
+            } catch is CredentialStoreError {
+                unavailable += 1
+            }
+        }
+        return (migrated, unavailable)
+    }
+
     public static func `default`() throws -> SafarierWorkspace {
         SafarierWorkspace(root: try FileManager.safarierSupportDirectory())
     }

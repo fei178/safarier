@@ -60,8 +60,14 @@ struct ProfileTableImportView: View {
                     TableColumn("分组") { Text($0.group.isEmpty ? L10n.text("未分组") : $0.group) }
                     TableColumn("账号平台") { Text($0.account?.platform ?? "—") }
                     TableColumn("用户账号") { Text(verbatim: $0.account?.username ?? "").privacySensitive() }
-                    TableColumn("密码") { secret($0.account?.password != nil, $0.account?.passwordReference, in: $0) }.width(58)
-                    TableColumn("2FA 密钥") { secret(false, $0.account?.twoFactorReference, in: $0) }.width(70)
+                    TableColumn("密码") { row in
+                        if row.error == nil, let password = row.account?.password, !password.isEmpty {
+                            Text(verbatim: password).textSelection(.enabled)
+                        } else {
+                            secret(row.account?.passwordReference, in: row)
+                        }
+                    }.width(150)
+                    TableColumn("2FA 密钥") { secret($0.account?.twoFactorReference, in: $0) }.width(150)
                     TableColumn(batch.fillExisting ? L10n.text("环境编号") : L10n.text("代理类型")) { row in
                         if batch.fillExisting { Text(row.original.flatMap { model.profileNumbers[$0.id] }.map(String.init) ?? "—") }
                         else if let proxy = row.profile?.privateProxy { Text(DisplayText.proxyKind(proxy.kind)) }
@@ -80,15 +86,15 @@ struct ProfileTableImportView: View {
             if batch.fillExisting {
                 Text("没有平台账号的环境需提供唯一匹配的环境名称。请核对环境编号，确认后再补全。")
             } else {
-                    Text("可导入 XLSX 或粘贴带表头的表格。每行创建一个环境，平台（platform）填域名，账号（username）填登录名。密码保存到环境配置，2FA 密钥存入钥匙串。")
+                    Text("可导入 XLSX 或粘贴带表头的表格。每行创建一个环境，平台（platform）填域名，账号（username）填登录名。密码保存到环境资料，2FA 密钥保存在本机凭据文件。")
             }
         }
     }
 
-    private func secret(_ isPlainText: Bool, _ reference: UUID?, in row: ProfileImportRow) -> Text {
-        if isPlainText, row.error == nil { return Text(verbatim: "••••••") }
+    private func secret(_ reference: UUID?, in row: ProfileImportRow) -> Text {
         guard let reference, row.error == nil else { return Text(verbatim: "—") }
-        return row.accountSecrets[reference] == nil ? Text("保留") : Text(verbatim: "••••••")
+        guard let value = row.accountSecrets[reference] else { return Text("保留") }
+        return Text(verbatim: value)
     }
 
     private func read(_ source: BulkProfileCreation.TableSource) {

@@ -7,7 +7,7 @@ import SafarierObjCSupport
 let arguments = Array(CommandLine.arguments.dropFirst())
 let role = ExecutableRole.resolve(arguments)
 
-// 启动时统一静默。仅管理器账号编辑器可按用户请求为单次读取允许系统弹窗。
+// 统一关闭钥匙串交互；用户凭据迁移遇阻时返回错误，不弹系统授权框。
 guard SFRDisableLoginKeychainPrompts() == errSecSuccess else {
     let message = L10n.text("无法以非交互方式访问钥匙串。")
     FileHandle.standardError.write(Data("\(message)\n".utf8))

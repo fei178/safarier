@@ -11,7 +11,7 @@ public struct ProfileProxy: Codable, Equatable, Sendable {
     public var host: String
     public var port: Int
     public var username: String?
-    /// 未换过钥匙串项时为 nil，继续使用原来的 UUID 键。
+    /// 保留旧凭据引用的兼容键；新值写入工作区凭据文件。
     public var passwordRevision: UUID?
 
     public init(kind: ProxyKind, host: String, port: Int, username: String? = nil) {
@@ -63,7 +63,7 @@ public extension String {
     }
 }
 
-/// 独立代理密码通过 `credentialKey` 从钥匙串读取；自定义前置 JSON 可能含认证信息。
+/// 独立代理密码通过 `credentialKey` 从工作区凭据文件读取；自定义前置 JSON 可能含认证信息。
 public struct ProxySettings: Codable, Equatable, Identifiable, Sendable {
     public let id: UUID
     public var name: String

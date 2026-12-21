@@ -235,7 +235,7 @@ struct AccountCodeView: View {
                     let result = generator.value(at: context.date)
                     HStack(spacing: 10) {
                         HStack(spacing: 2) {
-                            Text(verbatim: result.code).privacySensitive()
+                            Text(verbatim: result.code).textSelection(.enabled)
                             Text(verbatim: "(\(result.remaining)s)").foregroundStyle(.blue)
                         }.monospacedDigit().fontWeight(.medium)
                         AccountCopyButton("复制验证码", sensitive: true) { generator.value(at: Date()).code }
@@ -248,7 +248,7 @@ struct AccountCodeView: View {
                 let key = try await ProfilePlatformAccount.secret(for: reference, in: credentials)
                 generator = AccountTOTP(storedKey: key)
                 if generator == nil { error = L10n.text("请检查 Base32 密钥或 6 位、30 秒的 TOTP 配置链接。") }
-            } catch { if !Task.isCancelled { self.error = L10n.text("无法从钥匙串读取 2FA 密钥。") } }
+            } catch { if !Task.isCancelled { self.error = L10n.text("无法读取 2FA 密钥。") } }
         }
     }
 }

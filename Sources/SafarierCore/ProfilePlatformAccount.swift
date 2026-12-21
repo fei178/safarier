@@ -1,6 +1,6 @@
 import Foundation
 
-/// 登录资料保存平台、账号名和密码；旧版本迁移来的密码引用仍可读取。2FA 密钥继续留在钥匙串。
+/// 登录资料保存平台、账号名和密码；旧密码引用及 2FA 密钥由 workspace 凭据文件兼容读取。
 public struct ProfilePlatformAccount: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var platform: String

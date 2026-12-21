@@ -28,6 +28,7 @@ enum ManagerGUI {
         let workspace: SafarierWorkspace
         do {
             workspace = try SafarierWorkspace.default()
+            _ = try workspace.migrateLegacyCredentials()
             ManagerApp.workspace = workspace
         } catch {
             ManagerCLI.printError(L10n.text("无法打开元数据目录：%@", String(describing: error)))

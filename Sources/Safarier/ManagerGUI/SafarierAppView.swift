@@ -164,7 +164,7 @@ struct SafarierAppView: View {
         case .deleteExtension:
             return Text("将从所有环境移除此扩展并删除本机安装文件。")
         case .deleteProxy:
-            return Text("删除代理配置及钥匙串中的密码。被环境或其他代理引用的代理不能删除。")
+            return Text("删除代理配置及本机保存的密码。被环境或其他代理引用的代理不能删除。")
         }
     }
 }

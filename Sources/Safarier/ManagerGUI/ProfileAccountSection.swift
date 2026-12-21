@@ -156,7 +156,6 @@ struct CredentialField: View {
                 Text(verbatim: "…")
             }
         }
-        .privacySensitive()
         .task(id: key) {
             saved = nil
             erased = false

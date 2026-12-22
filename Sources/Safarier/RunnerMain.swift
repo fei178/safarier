@@ -187,10 +187,11 @@ enum RunnerMain {
                 probe.start()
             } else {
                 app.setActivationPolicy(.regular)
-                if let icon = NSImage(named: "AppIcon") { app.applicationIconImage = icon }
                 app.mainMenu = BrowserMenu.make()
                 let session = BrowserSession(profile: effectiveProfile, output: output, outboundDescription: outboundDescription, diagnostics: diagnostics, workspace: workspace)
-                let info = spec.showProfileInfo ? ProfileStartInfo(profile: effectiveProfile, number: snapshot.numbers[profile.id],
+                let number = snapshot.numbers[profile.id]
+                session.dockIcon = dockIcon(NSImage(named: "AppIcon") ?? app.applicationIconImage, number: number)
+                let info = spec.showProfileInfo ? ProfileStartInfo(profile: effectiveProfile, number: number,
                     organization: snapshot.organization, proxyType: proxyType ?? outboundDescription,
                     geo: resolvedGeo) : nil
                 controller = session
@@ -210,6 +211,30 @@ enum RunnerMain {
             fail(L10n.text("Runner 启动失败：%@", error.localizedDescription))
         } catch {
             fail(L10n.text("Runner 启动失败：%@", String(describing: error)))
+        }
+    }
+
+    /// 每个 Runner 单独合成图标，保留管理器和起始页共用的原图。
+    static func dockIcon(_ icon: NSImage, number: Int?) -> NSImage {
+        guard let number else { return icon }
+        return NSImage(size: NSSize(width: 256, height: 256), flipped: false) { bounds in
+            icon.draw(in: bounds)
+            let badge = NSRect(x: 16, y: 12, width: 224, height: 88)
+            NSColor(srgbRed: 0, green: 0.44, blue: 0.44, alpha: 1).setFill()
+            NSBezierPath(roundedRect: badge, xRadius: badge.height / 2, yRadius: badge.height / 2).fill()
+
+            let label = NSAttributedString(string: String(number), attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 74, weight: .medium),
+                .foregroundColor: NSColor.white,
+            ])
+            let size = label.size()
+            let scale = min(1, (badge.width - 32) / size.width)
+            let transform = NSAffineTransform()
+            transform.translateX(by: badge.midX, yBy: badge.midY)
+            transform.scale(by: scale)
+            transform.concat()
+            label.draw(at: NSPoint(x: -size.width / 2, y: -size.height / 2))
+            return true
         }
     }
 

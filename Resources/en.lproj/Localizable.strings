@@ -215,6 +215,8 @@
 "删除此收藏" = "Delete Favorite";
 "删除环境…" = "Delete Profile…";
 "删除环境「%@」？" = "Delete Profile “%@”?";
+"删除已选 %lld 个环境？" = "Delete %lld Selected Profiles?";
+"批量删除（%lld）" = "Delete Selected (%lld)";
 "删除订阅…" = "Delete Subscription…";
 "删除订阅「%@」失败" = "Failed to Delete Subscription “%@”";
 "删除订阅「%@」？" = "Delete Subscription “%@”?";
@@ -254,6 +256,8 @@
 "取消测试" = "Cancel Test";
 "只删除本地保存的订阅链接和节点缓存。" = "Only the locally saved subscription link and node cache are deleted.";
 "只删除环境，保留数据" = "Delete Profile Only, Keep Data";
+"部分环境删除失败" = "Some Profiles Couldn’t Be Deleted";
+"环境已删除，但凭据清理失败" = "Profiles Deleted, but Credential Cleanup Failed";
 "可选" = "Optional";
 "台式主机" = "Desktop";
 "合并所有窗口" = "Merge All Windows";

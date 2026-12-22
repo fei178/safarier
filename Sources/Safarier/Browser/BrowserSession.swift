@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import WebKit
 import SafarierCore
 import SafarierWebKit
@@ -40,6 +41,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     private weak var activeExtensionTab: BrowserWindowController?
     private var sourceWindows: [PageSourceWindowController] = []
     private var reportPrinted = false
+    var dockIcon: NSImage?
     private var didFinishLaunching = false
     private var pendingStartup: (urls: [URL], background: Bool, info: ProfileStartInfo?)?
     /// 默认关闭：普通浏览时不向系统登记可远程检查的调试目标。「开发 → 允许检查网页元素」打开，
@@ -789,6 +791,8 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
+        // 新安装后同时启动多个环境时，过早设置的图标可能被系统的默认图标覆盖。
+        if let dockIcon { NSApp.applicationIconImage = dockIcon }
         guard let startup = pendingStartup else { return }
         pendingStartup = nil
         importInitialCookiesThenStart(urls: startup.urls, background: startup.background, info: startup.info)
@@ -836,6 +840,87 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
 
 extension BrowserSession: NSMenuItemValidation {}
 
+func nativeMessageResponse(hostURL: URL, arguments: [String] = [], requestBody: String, errorDomain: String, missingHostMessage: String) throws -> [String: Any] {
+    guard FileManager.default.isExecutableFile(atPath: hostURL.path) else {
+        throw NSError(
+            domain: errorDomain,
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: missingHostMessage]
+        )
+    }
+
+    let process = Process()
+    let input = Pipe()
+    let output = Pipe()
+    let errors = Pipe()
+    process.executableURL = hostURL
+    process.arguments = arguments
+    process.standardInput = input
+    process.standardOutput = output
+    process.standardError = errors
+    try process.run()
+
+    let body = Data(requestBody.utf8)
+    let size = UInt32(body.count)
+    var frame = Data([
+        UInt8(size & 0xff), UInt8((size >> 8) & 0xff),
+        UInt8((size >> 16) & 0xff), UInt8((size >> 24) & 0xff),
+    ])
+    frame.append(body)
+    do {
+        try input.fileHandleForWriting.write(contentsOf: frame)
+        try input.fileHandleForWriting.close()
+    } catch {
+        process.terminate()
+        throw error
+    }
+
+    let response = output.fileHandleForReading.readDataToEndOfFile()
+    let detail = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        let message = detail.flatMap { $0.isEmpty ? nil : $0 } ?? "Native Messaging 辅助程序连接失败。"
+        throw NSError(
+            domain: errorDomain,
+            code: Int(process.terminationStatus),
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+    }
+    guard response.count >= 4 else {
+        throw NSError(domain: errorDomain, code: 2, userInfo: [NSLocalizedDescriptionKey: "Native Messaging 辅助程序返回了空响应。"])
+    }
+    let bytes = [UInt8](response.prefix(4))
+    let length = Int(bytes[0]) | Int(bytes[1]) << 8 | Int(bytes[2]) << 16 | Int(bytes[3]) << 24
+    guard length == response.count - 4,
+          let value = try JSONSerialization.jsonObject(with: response.dropFirst(4)) as? [String: Any] else {
+        throw NSError(domain: errorDomain, code: 3, userInfo: [NSLocalizedDescriptionKey: "Native Messaging 辅助程序响应格式无效。"])
+    }
+    return value
+}
+
+private func passkeyNativeMessageResponse() throws -> [String: Any] {
+    let hostURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/PasskeySimulator/pksim-native-host")
+    return try nativeMessageResponse(
+        hostURL: hostURL,
+        arguments: ["chrome-extension://kdppecbmffcdpkcammlmcmdjihnecjbi/"],
+        requestBody: #"{"type":"getInstallId"}"#,
+        errorDomain: "PasskeySimulatorNativeMessaging",
+        missingHostMessage: "请先运行 `bash native-host/install.sh` 安装 Passkey Simulator Native Messaging 辅助程序，再重启起源浏览器。"
+    )
+}
+
+func taxHelperNativeMessageResponse() throws -> [String: Any] {
+    let hostURL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/TaxHelper/native_host")
+    return try nativeMessageResponse(
+        hostURL: hostURL,
+        requestBody: #"{"type":"getDeviceId"}"#,
+        errorDomain: "TaxHelperNativeMessaging",
+        missingHostMessage: "请先在项目目录运行 `./install-native-host.sh --safari` 安装 TaxHelper 授权 ID 辅助程序，再重启起源浏览器。"
+    )
+}
+
 @available(macOS 15.4, *)
 extension BrowserSession: WKWebExtensionControllerDelegate {
     func webExtensionController(_ controller: WKWebExtensionController, openWindowsFor context: WKWebExtensionContext) -> [any WKWebExtensionWindow] {
@@ -853,6 +938,26 @@ extension BrowserSession: WKWebExtensionControllerDelegate {
         let host = (configuration.window as? BrowserExtensionWindow)?.selectedController
         let tab = openTab(in: host, url: configuration.url, background: !configuration.shouldBeActive)
         completionHandler(tab, nil)
+    }
+
+    func webExtensionController(_ controller: WKWebExtensionController, sendMessage message: Any, toApplicationWithIdentifier applicationIdentifier: String?, for context: WKWebExtensionContext, replyHandler: @escaping (Any?, (any Error)?) -> Void) {
+        let type = (message as? [String: Any])?["type"] as? String
+        switch (applicationIdentifier, type) {
+        case ("com.passkeysimulator.install_id", "getInstallId"):
+            do {
+                replyHandler(try passkeyNativeMessageResponse(), nil)
+            } catch {
+                replyHandler(nil, error)
+            }
+        case ("com.taxhelper.install_id", "getDeviceId"):
+            do {
+                replyHandler(try taxHelperNativeMessageResponse(), nil)
+            } catch {
+                replyHandler(nil, error)
+            }
+        default:
+            replyHandler(nil, NSError(domain: "NativeMessaging", code: 4, userInfo: [NSLocalizedDescriptionKey: "不支持此 Native Messaging 请求。"]))
+        }
     }
 }
 

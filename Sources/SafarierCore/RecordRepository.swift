@@ -85,8 +85,10 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
     }
 
     @discardableResult
-    public func delete(id: UUID, credentials: any CredentialStore = KeychainCredentialStore(), check: ([Record]) throws -> Void = { _ in }) throws -> Record {
-        try mutateDocument(credentials: credentials) { document in
+    public func delete(id: UUID, credentials: any CredentialStore = KeychainCredentialStore(),
+                       allowingInaccessibleCredentialRemoval: Bool = false,
+                       check: ([Record]) throws -> Void = { _ in }) throws -> Record {
+        try mutateDocument(credentials: credentials, allowingInaccessibleCredentialRemoval: allowingInaccessibleCredentialRemoval) { document in
             guard let index = document.records.firstIndex(where: { $0.id == id }) else { throw RepositoryError.notFound(id) }
             try check(document.records)
             return document.records.remove(at: index)
@@ -100,6 +102,7 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
     }
 
     func mutateDocument<T>(secrets: [UUID: String] = [:], credentials: any CredentialStore = KeychainCredentialStore(),
+                           allowingInaccessibleCredentialRemoval: Bool = false,
                            _ body: (inout JSONDocumentStore<Record>.Document) throws -> T) throws -> T {
         try withLockedDocument { original in
             var document = original
@@ -116,7 +119,8 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
                     document.lastIPs = lastIPs.filter { ids.contains($0.key) }
                 }
             }
-            try commitAccounts(from: original.records, to: document.records, secrets: secrets, credentials: credentials) {
+            try commitAccounts(from: original.records, to: document.records, secrets: secrets, credentials: credentials,
+                               allowingInaccessibleCredentialRemoval: allowingInaccessibleCredentialRemoval) {
                 try store.save(document.records, profileNumbers: document.profileNumbers, organization: document.organization, lastIPs: document.lastIPs)
             }
             return result
@@ -146,10 +150,12 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
 
     // 在 profiles.json 文件锁内写新凭据、回收最后一个引用，并在元数据提交失败时回滚。
     private func commitAccounts(from original: [Record], to updated: [Record], secrets: [UUID: String],
-                                credentials: any CredentialStore, write: () throws -> Void) throws {
+                                credentials: any CredentialStore, allowingInaccessibleCredentialRemoval: Bool,
+                                write: () throws -> Void) throws {
         let previous = Self.accountReferences(in: original)
         let next = Self.accountReferences(in: updated)
-        // 旧签名的钥匙串项可能拒绝读取。仅在同一账号的同一字段已另存新值时保留旧项；清除或删除仍须成功。
+        var inaccessibleRemoved: [String] = []
+        // 更新账号时保留不可读但已替换的旧项；环境删除允许在提交后尝试回收。
         func replacedSecret(_ ref: UUID) -> Bool {
             guard let before = original as? [Profile], let after = updated as? [Profile] else { return false }
             return before.contains { profile in
@@ -174,6 +180,10 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
                 let old: String?
                 do { old = try credentials.password(forKey: key) }
                 catch let error as CredentialStoreError where error.accessDenied && replacedSecret(ref) { continue }
+                catch let error as CredentialStoreError where error.accessDenied && allowingInaccessibleCredentialRemoval {
+                    inaccessibleRemoved.append(key)
+                    continue
+                }
                 if let old {
                     try credentials.removePassword(forKey: key)
                     removed[key] = old
@@ -185,6 +195,9 @@ public final class RecordRepository<Record: ValidatableRecord>: @unchecked Senda
             for (key, value) in removed { try credentials.setPassword(value, forKey: key) }
             throw error
         }
+        // The metadata commit succeeded, so an unreadable legacy secret no longer has an owner.
+        // WorkspaceCredentialStore records a local tombstone even if the old Keychain item is blocked.
+        for key in inaccessibleRemoved { try? credentials.removePassword(forKey: key) }
     }
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {

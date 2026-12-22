@@ -233,6 +233,12 @@ struct ProfileListView: View {
             .fixedSize().disabled(checked.isEmpty)
             Button("移动") { membership = MembershipTarget(profiles: checked.map(\.profile), editsGroup: true) }
                 .disabled(checked.isEmpty)
+            Button(role: .destructive) {
+                model.confirmation = .deleteProfiles(checked.map(\.profile))
+            } label: {
+                Label(L10n.text("批量删除（%lld）", checked.count), systemImage: "trash")
+            }
+            .disabled(checked.isEmpty || checked.contains { $0.state != .stopped || model.purging.contains($0.id) || model.deletingProfiles.contains($0.id) })
             Menu("标签") {
                 Button("修改标签") { membership = MembershipTarget(profiles: checked.map(\.profile), editsGroup: false) }
                     .disabled(checked.isEmpty)
@@ -531,7 +537,7 @@ struct ProfileListView: View {
 
     @ViewBuilder private func rowMenu(_ row: ProfileListRow) -> some View {
         let profile = row.profile
-        let busy = row.state != .stopped || model.purging.contains(row.id)
+        let busy = row.state != .stopped || model.purging.contains(row.id) || model.deletingProfiles.contains(row.id)
         Button("编辑环境…") { model.openProfileEditor(row.id) }
         Button("修改名称") { beginQuickEdit(.name, row: row) }
         Button("修改备注") { beginQuickEdit(.notes, row: row) }

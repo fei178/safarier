@@ -167,6 +167,31 @@ final class ManagerWindowLifecycleTests: XCTestCase {
         XCTAssertEqual(detectedPID, getpid())
     }
 
+    func testRunnerDockIconShowsZeroAndFitsLongProfileNumbers() throws {
+        let base = NSImage(size: NSSize(width: 64, height: 64), flipped: false) { bounds in
+            NSColor.black.setFill()
+            bounds.fill()
+            return true
+        }
+        XCTAssertTrue(RunnerMain.dockIcon(base, number: nil) === base)
+
+        func digitWidth(_ number: Int) throws -> Int {
+            let icon = RunnerMain.dockIcon(base, number: number)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(icon.tiffRepresentation)))
+            let width = bitmap.pixelsWide, height = bitmap.pixelsHigh
+            XCTAssertEqual(bitmap.colorAt(x: width / 2, y: height / 4)?.greenComponent, 0)
+            // 黑色底图和青绿色标记均不含红色分量，用它定位下半部的白色数字。
+            let columns = (0..<width).filter { x in
+                (height / 2..<height).contains { y in (bitmap.colorAt(x: x, y: y)?.redComponent ?? 0) > 0.8 }
+            }
+            let first = try XCTUnwrap(columns.first), last = try XCTUnwrap(columns.last)
+            XCTAssertGreaterThan(first, width / 10)
+            XCTAssertLessThan(last, width * 9 / 10)
+            return last - first
+        }
+        XCTAssertGreaterThan(try digitWidth(123456), try digitWidth(0))
+    }
+
     func testBrowserMenuAndDockMenuExposeOpenManagerEntry() throws {
         _ = NSApplication.shared
         let mainMenu = BrowserMenu.make()

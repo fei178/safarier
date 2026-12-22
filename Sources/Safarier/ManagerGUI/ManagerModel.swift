@@ -95,6 +95,7 @@ final class ManagerModel: ObservableObject {
 
     enum Confirmation {
         case deleteProfile(Profile)
+        case deleteProfiles([Profile])
         case purgeProfile(Profile)
         case deleteSubscription(Subscription)
         case deleteProxy(ProxySettings)
@@ -133,6 +134,7 @@ final class ManagerModel: ObservableObject {
     @Published private(set) var refreshing: Set<UUID> = []
     /// 正在清理网站数据的 profile。
     @Published private(set) var purging: Set<UUID> = []
+    @Published private(set) var deletingProfiles: Set<UUID> = []
     @Published var selection: Selection?
     @Published var profileList = ProfileListState()
     @Published var profileEditorFocus: ProfileEditorField?
@@ -1047,24 +1049,60 @@ final class ManagerModel: ObservableObject {
 
     /// 先清数据再删记录：清除失败时记录还在，可以重试（与命令行 `profile delete --purge-data` 一致）。
     func delete(_ profile: Profile, purgeData: Bool) {
-        guard runState(profile.id) == .stopped, !purging.contains(profile.id) else { return }
+        delete([profile], purgeData: purgeData)
+    }
+
+    func delete(_ profiles: [Profile], purgeData: Bool) {
+        let ids = profiles.map(\.id)
+        guard !profiles.isEmpty, Set(ids).count == ids.count,
+              profiles.allSatisfy({ runState($0.id) == .stopped && !purging.contains($0.id) && !deletingProfiles.contains($0.id) }) else { return }
+        deletingProfiles.formUnion(ids)
         Task {
-            do {
-                let lock = try cookieLock(for: profile)
-                defer { lock.release() }
-                if purgeData, profile.mode == .persistent {
-                    purging.insert(profile.id)
-                    defer { purging.remove(profile.id) }
-                    try await DataStoreManager().removePersistentData(for: profile.id)
+            defer { deletingProfiles.subtract(ids) }
+            var failures: [(Profile, Error)] = []
+            var credentialCleanupFailures: [(Profile, Error)] = []
+            for profile in profiles {
+                do {
+                    if let error = try await removeProfile(profile, purgeData: purgeData) {
+                        credentialCleanupFailures.append((profile, error))
+                    }
+                } catch {
+                    failures.append((profile, error))
                 }
-                try withPrivateProxyPassword(nil, for: profile.id, from: profile.privateProxy, to: nil) { _ in
-                    try workspace.profiles.delete(id: profile.id, credentials: credentialStore)
-                }
-                workspace.removeRunnerArtifacts(for: profile.id)
-                reload()
-            } catch {
-                report(L10n.text("删除「%@」失败", profile.name), error)
             }
+            reload()
+            if failures.count == 1, let failure = failures.first {
+                report(L10n.text("删除「%@」失败", failure.0.name), failure.1)
+            } else if !failures.isEmpty {
+                message = Message(title: L10n.text("部分环境删除失败"), detail: failures.map {
+                    L10n.text("%@：%@", $0.0.name, DisplayText.describe($0.1))
+                }.joined(separator: "\n"))
+            } else if !credentialCleanupFailures.isEmpty {
+                message = Message(title: L10n.text("环境已删除，但凭据清理失败"), detail: credentialCleanupFailures.map {
+                    L10n.text("%@：%@", $0.0.name, DisplayText.describe($0.1))
+                }.joined(separator: "\n"))
+            }
+        }
+    }
+
+    private func removeProfile(_ profile: Profile, purgeData: Bool) async throws -> Error? {
+        let lock = try cookieLock(for: profile)
+        defer { lock.release() }
+        if purgeData, profile.mode == .persistent {
+            purging.insert(profile.id)
+            defer { purging.remove(profile.id) }
+            try await DataStoreManager().removePersistentData(for: profile.id)
+        }
+        try workspace.profiles.delete(id: profile.id, credentials: credentialStore,
+                                      allowingInaccessibleCredentialRemoval: true)
+        workspace.removeRunnerArtifacts(for: profile.id)
+        guard let proxy = profile.privateProxy, proxy.username != nil else { return nil }
+        do {
+            try credentialStore.removePassword(forKey: proxy.credentialKey(for: profile.id))
+            proxyCredentialRevision += 1
+            return nil
+        } catch {
+            return error
         }
     }
 

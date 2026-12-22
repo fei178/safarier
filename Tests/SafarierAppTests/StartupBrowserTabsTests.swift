@@ -122,6 +122,18 @@ final class StartupBrowserTabsTests: XCTestCase {
         XCTAssertEqual(session.openControllers.count, 2)
     }
 
+    func testDockIconIsAppliedAfterApplicationFinishesLaunching() throws {
+        let original = NSApp.applicationIconImage
+        defer { NSApp.applicationIconImage = original }
+        let icon = RunnerMain.dockIcon(NSImage(size: NSSize(width: 64, height: 64)), number: 13)
+        session.dockIcon = icon
+        NSApp.applicationIconImage = NSImage(size: NSSize(width: 64, height: 64))
+
+        session.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+
+        XCTAssertEqual(NSApp.applicationIconImage?.size, icon.size)
+    }
+
     func testFirstLaunchImportsPendingCookiesIntoTheEphemeralWindowStore() async throws {
         let pending = session.workspace.pendingCookieImports
         let id = session.profile.id

@@ -118,6 +118,7 @@ struct SafarierAppView: View {
     private var confirmationTitle: String {
         switch model.confirmation {
         case .deleteProfile(let profile): return L10n.text("删除环境「%@」？", profile.name)
+        case .deleteProfiles(let profiles): return L10n.text("删除已选 %lld 个环境？", profiles.count)
         case .purgeProfile(let profile): return L10n.text("清理「%@」的沙盒数据？", profile.name)
         case .deleteSubscription(let subscription): return L10n.text("删除订阅「%@」？", subscription.name)
         case .deleteProxy(let proxy): return L10n.text("删除代理「%@」？", proxy.name)
@@ -135,6 +136,13 @@ struct SafarierAppView: View {
                 Button("只删除环境，保留数据") { model.delete(profile, purgeData: false) }
             } else {
                 Button("删除", role: .destructive) { model.delete(profile, purgeData: false) }
+            }
+        case .deleteProfiles(let profiles):
+            if profiles.contains(where: { $0.mode == .persistent }) {
+                Button("删除并清除网站数据", role: .destructive) { model.delete(profiles, purgeData: true) }
+                Button("只删除环境，保留数据") { model.delete(profiles, purgeData: false) }
+            } else {
+                Button("删除", role: .destructive) { model.delete(profiles, purgeData: false) }
             }
         case .purgeProfile(let profile):
             Button("清理", role: .destructive) { model.purgeData(profile) }
@@ -155,6 +163,10 @@ struct SafarierAppView: View {
         switch confirmation {
         case .deleteProfile(let profile):
             return Text(L10n.text(profile.mode == .persistent
+                ? "环境配置会被删除。网站数据（Cookie、登录状态、缓存）可以一起清除，也可以留在磁盘上。"
+                : "临时环境没有保存在磁盘上的网站数据。"))
+        case .deleteProfiles(let profiles):
+            return Text(L10n.text(profiles.contains(where: { $0.mode == .persistent })
                 ? "环境配置会被删除。网站数据（Cookie、登录状态、缓存）可以一起清除，也可以留在磁盘上。"
                 : "临时环境没有保存在磁盘上的网站数据。"))
         case .purgeProfile:

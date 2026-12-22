@@ -74,6 +74,59 @@ final class ManagerFixesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
     }
 
+    func testGUIBulkProfileDeleteRemovesOnlySelectedProfiles() throws {
+        struct DeniedRead: CredentialStore {
+            let keys: Set<String>
+            let backing: InMemoryCredentialStore
+
+            func password(forKey key: String) throws -> String? {
+                if keys.contains(key) { throw CredentialStoreError.keychain(-25308) }
+                return try backing.password(forKey: key)
+            }
+            func setPassword(_ password: String, forKey key: String) throws {
+                try backing.setPassword(password, forKey: key)
+            }
+            func removePassword(forKey key: String) throws {
+                try backing.removePassword(forKey: key)
+            }
+        }
+
+        let first = Profile(name: "first", mode: .ephemeral,
+                            privateProxy: .init(kind: .socks5, host: "proxy.example.com", port: 1080, username: "sample"))
+        let accountReference = UUID()
+        var account = ProfilePlatformAccount(platform: "example.com", username: "sample")
+        account.passwordReference = accountReference
+        let second = Profile(name: "second", mode: .ephemeral, accounts: [account])
+        let selected = [first, second]
+        let retained = Profile(name: "retained", mode: .ephemeral)
+        let proxyKey = first.privateProxy!.credentialKey(for: first.id)
+        let backing = InMemoryCredentialStore()
+        try backing.setPassword("fixture-secret", forKey: proxyKey)
+        try workspace.profiles.saveProfiles(selected + [retained], creating: .init(),
+                                            accountSecrets: [accountReference: "fixture-account"], credentials: backing)
+        let accountKey = ProfilePlatformAccount.credentialKey(for: accountReference)
+        let logs = selected.map { workspace.runnerLogURL(for: $0.id) }
+        for log in logs {
+            try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: log)
+        }
+
+        let model = ManagerModel(workspace: workspace, credentials: DeniedRead(keys: [proxyKey, accountKey], backing: backing))
+        let visible = selected.map(\.id) + [retained.id]
+        model.profileList.select(first.id, among: visible, extending: false, toggling: false)
+        model.profileList.select(second.id, among: visible, extending: false, toggling: true)
+        let checked = model.profiles.filter { model.profileList.checked.contains($0.id) }
+        XCTAssertEqual(Set(checked.map(\.id)), Set(selected.map(\.id)))
+        model.delete(checked, purgeData: false)
+        spin(until: { model.profiles.map(\.id) == [retained.id] && model.deletingProfiles.isEmpty })
+
+        XCTAssertEqual(model.profiles.map(\.id), [retained.id])
+        XCTAssertTrue(logs.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertNil(try backing.password(forKey: proxyKey))
+        XCTAssertNil(try backing.password(forKey: accountKey))
+        XCTAssertNil(model.message)
+    }
+
     /// 订阅这次返回的内容里没有节点：命令行和图形界面都不拿空列表覆盖已有节点。
     func testRefreshWithNoNodesKeepsCachedNodes() throws {
         XCTAssertEqual(ManagerCLI.run(["sub", "add", "--name", "s", "--url", link]), 0)

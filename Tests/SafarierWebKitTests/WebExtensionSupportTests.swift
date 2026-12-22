@@ -19,6 +19,7 @@ private final class ExtensionNavigationObserver: NSObject, WKNavigationDelegate 
 private final class TestWebExtensionBrowser: NSObject, WKWebExtensionControllerDelegate, WKWebExtensionWindow, WKWebExtensionTab {
     weak var page: WKWebView?
     var webViewRequests = 0
+    var nativeMessages: [(String?, Any)] = []
 
     func webExtensionController(_ controller: WKWebExtensionController, openWindowsFor context: WKWebExtensionContext) -> [any WKWebExtensionWindow] {
         [self]
@@ -26,6 +27,11 @@ private final class TestWebExtensionBrowser: NSObject, WKWebExtensionControllerD
 
     func webExtensionController(_ controller: WKWebExtensionController, focusedWindowFor context: WKWebExtensionContext) -> (any WKWebExtensionWindow)? {
         self
+    }
+
+    func webExtensionController(_ controller: WKWebExtensionController, sendMessage message: Any, toApplicationWithIdentifier applicationIdentifier: String?, for context: WKWebExtensionContext, replyHandler: @escaping (Any?, (any Error)?) -> Void) {
+        nativeMessages.append((applicationIdentifier, message))
+        replyHandler(["installId": "00000000-0000-4000-8000-000000000001"], nil)
     }
 
     func tabs(for context: WKWebExtensionContext) -> [any WKWebExtensionTab] { [self] }
@@ -185,6 +191,57 @@ final class WebExtensionSupportTests: XCTestCase {
         XCTAssertTrue(controller.extensionContexts.isEmpty)
         XCTAssertFalse(runtime.hasPopup(for: record.id))
         XCTAssertNil(runtime.popup(for: record.id))
+    }
+
+    func testNativeMessagingPermissionIsGrantedWhenRequested() async throws {
+        guard #available(macOS 15.4, *) else { throw XCTSkip("Requires WKWebExtension") }
+        let workspace = try makeWorkspace()
+        let source = try popupSource(in: workspace, name: "Native messaging", version: "1.0")
+        let manifestURL = source.appendingPathComponent("manifest.json")
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as? [String: Any])
+        manifest["permissions"] = ["nativeMessaging"]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+
+        let record = try workspace.importExtension(from: source)
+        try workspace.setExtensionEnabled(true, for: record)
+        let runtime = try makeRuntime(in: workspace)
+        await runtime.load(record)
+        let context = try XCTUnwrap(runtime.controller.extensionContexts.first)
+        XCTAssertTrue(context.currentPermissions.contains(.nativeMessaging))
+        runtime.unload(record)
+    }
+
+    func testNativeMessagingPromiseAPIReachesControllerDelegate() async throws {
+        guard #available(macOS 15.4, *) else { throw XCTSkip("Requires WKWebExtension") }
+        guard let sourcePath = ProcessInfo.processInfo.environment["PASSKEY_SIM_EXTENSION_DIR"] else {
+            throw XCTSkip("Set PASSKEY_SIM_EXTENSION_DIR to the Passkey Simulator extension source")
+        }
+        let workspace = try makeWorkspace()
+        let source = URL(fileURLWithPath: sourcePath, isDirectory: true)
+        let record = try workspace.importExtension(from: source)
+        try workspace.setExtensionEnabled(true, for: record)
+
+        let runtime = try makeRuntime(in: workspace)
+        let browser = TestWebExtensionBrowser()
+        runtime.controller.delegate = browser
+        await runtime.load(record)
+        guard let context = runtime.controller.extensionContexts.first else {
+            XCTFail("Native messaging extension did not load: \(String(describing: runtime.states[record.id]))")
+            return
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            context.loadBackgroundContent { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+        for _ in 0..<100 where browser.nativeMessages.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let call = try XCTUnwrap(browser.nativeMessages.first)
+        XCTAssertEqual(call.0, "com.passkeysimulator.install_id")
+        XCTAssertEqual((call.1 as? [String: Any])?["type"] as? String, "getInstallId")
+        runtime.unload(record)
     }
 
     func testGlobalEnablementKeepsContextsAndStoresSeparateAcrossProfiles() async throws {

@@ -139,14 +139,19 @@ struct ProfileAccountCell: View {
         let account: ProfilePlatformAccount
 
         var body: some View {
-            Text(verbatim: account.password ?? "")
-                .task(id: account.passwordReference) {
-                    guard account.password == nil, let reference = account.passwordReference else { return }
-                    do {
-                        guard let value = try await model.credentialPreview(for: ProfilePlatformAccount.credentialKey(for: reference)),
-                              !Task.isCancelled else { return }
-                        try model.migrateAccountPassword(value, profileID: profileID, accountID: account.id, reference: reference)
-                    } catch {}
+            HStack(spacing: 4) {
+                Text(verbatim: account.password ?? "")
+                AccountCopyButton("复制密码", sensitive: true) {
+                    try await account.resolvedPassword(in: model.credentialStore)
+                }
+            }
+            .task(id: account.passwordReference) {
+                guard account.password == nil, let reference = account.passwordReference else { return }
+                do {
+                    guard let value = try await model.credentialPreview(for: ProfilePlatformAccount.credentialKey(for: reference)),
+                          !Task.isCancelled else { return }
+                    try model.migrateAccountPassword(value, profileID: profileID, accountID: account.id, reference: reference)
+                } catch {}
             }
         }
     }

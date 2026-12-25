@@ -91,6 +91,28 @@ final class ProfileTableImportTests: XCTestCase {
         XCTAssertThrowsError(try ProfileImportTable.prepare(ProfileImportWorkbook.pasted("平台,账号,username\nexample.org,a,b"), proxies: []))
     }
 
+    func testWorkbookImportUnquotesWrappedSecretsWithoutChangingTheirContents() async throws {
+        let url = root.appendingPathComponent("wrapped-secrets.xlsx")
+        let headers = ["name", "platform", "username", "password", "fakey", "proxytype", "proxy"]
+        try ProfileExportTarget.writeWorkbook([
+            headers,
+            ["Sample", "example.org", "user", "\"fixture-password\"", "\"fixture-factor\"",
+             "socks5", "192.0.2.1:1080:proxy-user:\"fixture-proxy-password\""]
+        ], sheetName: "user_list", textColumns: true, to: url)
+
+        let model = ManagerModel(workspace: workspace, credentials: credentials)
+        let batch = model.bulkProfiles
+        batch.method = .table
+        await batch.read(.workbook(url), proxies: [])
+
+        let row = try XCTUnwrap(batch.importRows.first)
+        let account = try XCTUnwrap(row.profile?.accounts.first)
+        XCTAssertEqual(account.password, "fixture-password")
+        let factor = try XCTUnwrap(account.twoFactorReference)
+        XCTAssertEqual(row.accountSecrets[factor], "fixture-factor")
+        XCTAssertEqual(row.proxyPassword, "fixture-proxy-password")
+    }
+
     func testInvalidAccountOrProxyDoesNotKeepSecretsOrCreateEmptyProfile() throws {
         let lines = try ProfileImportWorkbook.pasted("""
         name,platform,username,password,fakey,proxyid

@@ -898,24 +898,55 @@ func nativeMessageResponse(hostURL: URL, arguments: [String] = [], requestBody: 
     return value
 }
 
-private func passkeyNativeMessageResponse() throws -> [String: Any] {
+private func passkeyNativeMessageResponse(type: String, license: String? = nil) throws -> [String: Any] {
     let hostURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/PasskeySimulator/pksim-native-host")
+    let requestBody: String
+    switch type {
+    case "getInstallId": requestBody = #"{"type":"getInstallId"}"#
+    case "getLicense": requestBody = #"{"type":"getLicense"}"#
+    case "setLicense":
+        guard let license, validSharedLicenseCode(license) else {
+            throw NSError(domain: "PasskeySimulatorNativeMessaging", code: 4, userInfo: [NSLocalizedDescriptionKey: "共享授权码格式无效。"])
+        }
+        requestBody = "{\"type\":\"setLicense\",\"license\":\"\(license)\"}"
+    default:
+        throw NSError(domain: "PasskeySimulatorNativeMessaging", code: 5, userInfo: [NSLocalizedDescriptionKey: "不支持此 Native Messaging 请求。"])
+    }
     return try nativeMessageResponse(
         hostURL: hostURL,
         arguments: ["chrome-extension://kdppecbmffcdpkcammlmcmdjihnecjbi/"],
-        requestBody: #"{"type":"getInstallId"}"#,
+        requestBody: requestBody,
         errorDomain: "PasskeySimulatorNativeMessaging",
         missingHostMessage: "请先运行 `bash native-host/install.sh` 安装 Passkey Simulator Native Messaging 辅助程序，再重启起源浏览器。"
     )
 }
 
-func taxHelperNativeMessageResponse() throws -> [String: Any] {
+private func validSharedLicenseCode(_ code: String) -> Bool {
+    code.hasPrefix("LD1.") && code.utf8.count <= 4096 && code.utf8.allSatisfy { byte in
+        (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 46 || byte == 45 || byte == 95
+    }
+}
+
+func taxHelperNativeMessageResponse(type: String, code: String? = nil) throws -> [String: Any] {
     let hostURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/TaxHelper/native_host")
+    let requestBody: String
+    switch type {
+    case "getDeviceId": requestBody = #"{"type":"getDeviceId"}"#
+    case "getLicenseCode": requestBody = #"{"type":"getLicenseCode"}"#
+    case "setLicenseCode":
+        guard let code, validSharedLicenseCode(code) else {
+            throw NSError(domain: "TaxHelperNativeMessaging", code: 4, userInfo: [NSLocalizedDescriptionKey: "共享授权码格式无效。"])
+        }
+        requestBody = "{\"type\":\"setLicenseCode\",\"code\":\"\(code)\"}"
+    default:
+        throw NSError(domain: "TaxHelperNativeMessaging", code: 5, userInfo: [NSLocalizedDescriptionKey: "不支持此 Native Messaging 请求。"])
+    }
     return try nativeMessageResponse(
         hostURL: hostURL,
-        requestBody: #"{"type":"getDeviceId"}"#,
+        requestBody: requestBody,
         errorDomain: "TaxHelperNativeMessaging",
         missingHostMessage: "请先在项目目录运行 `./install-native-host.sh --safari` 安装 TaxHelper 授权 ID 辅助程序，再重启起源浏览器。"
     )
@@ -943,15 +974,29 @@ extension BrowserSession: WKWebExtensionControllerDelegate {
     func webExtensionController(_ controller: WKWebExtensionController, sendMessage message: Any, toApplicationWithIdentifier applicationIdentifier: String?, for context: WKWebExtensionContext, replyHandler: @escaping (Any?, (any Error)?) -> Void) {
         let type = (message as? [String: Any])?["type"] as? String
         switch (applicationIdentifier, type) {
-        case ("com.passkeysimulator.install_id", "getInstallId"):
+        case ("com.passkeysimulator.install_id", let type?) where ["getInstallId", "getLicense"].contains(type):
             do {
-                replyHandler(try passkeyNativeMessageResponse(), nil)
+                replyHandler(try passkeyNativeMessageResponse(type: type), nil)
             } catch {
                 replyHandler(nil, error)
             }
-        case ("com.taxhelper.install_id", "getDeviceId"):
+        case ("com.passkeysimulator.install_id", "setLicense"):
             do {
-                replyHandler(try taxHelperNativeMessageResponse(), nil)
+                let license = (message as? [String: Any])?["license"] as? String
+                replyHandler(try passkeyNativeMessageResponse(type: "setLicense", license: license), nil)
+            } catch {
+                replyHandler(nil, error)
+            }
+        case ("com.taxhelper.install_id", let type?) where ["getDeviceId", "getLicenseCode"].contains(type):
+            do {
+                replyHandler(try taxHelperNativeMessageResponse(type: type), nil)
+            } catch {
+                replyHandler(nil, error)
+            }
+        case ("com.taxhelper.install_id", "setLicenseCode"):
+            do {
+                let code = (message as? [String: Any])?["code"] as? String
+                replyHandler(try taxHelperNativeMessageResponse(type: "setLicenseCode", code: code), nil)
             } catch {
                 replyHandler(nil, error)
             }

@@ -60,8 +60,9 @@ enum ProfileImportTable {
                 row.group = group == "未分组" || group.lowercased() == "ungrouped" ? "" : group
                 guard row.group.count <= 30 else { throw OrganizationError.groupLength }
                 // 密码首尾的空格也属于密码，不按普通表格字段裁剪。
-                let password = fields["password"] ?? ""
-                let platform = field("platform"), username = field("username"), twoFactor = field("fakey")
+                let password = unquoteImportedSecret(fields["password"] ?? "")
+                let platform = field("platform"), username = field("username")
+                let twoFactor = unquoteImportedSecret(field("fakey"))
                 var profile = Profile(name: name, mode: .persistent, notes: field("remark"),
                                       deviceModel: existing == nil ? MacDeviceModel.randomPreset().id : nil)
                 if existing != nil || !platform.isEmpty || !username.isEmpty || !password.isEmpty || !twoFactor.isEmpty {
@@ -107,7 +108,7 @@ enum ProfileImportTable {
                     if parsed.username != nil && parsed.password?.isEmpty != false { throw ProxyManagementError.missingPassword }
                     profile.setOutbound(.privateProxy(.init(kind: parsed.kind ?? kind ?? .socks5, host: parsed.host,
                                                             port: parsed.port, username: parsed.username)))
-                    row.proxyPassword = parsed.password
+                    row.proxyPassword = parsed.password.map(unquoteImportedSecret)
                     if !reference.isEmpty { row.skipped.append("proxyid") }
                 } else if !reference.isEmpty {
                     guard let id = UUID(uuidString: reference), let proxy = proxies.first(where: { $0.id == id }),
@@ -142,6 +143,24 @@ enum ProfileImportTable {
             }
         }
         return rows
+    }
+
+    // 一些表格工具把密码单元格的 CSV 包裹引号当成了正文；只解包完整的外层引号，
+    // 保留密码内部的引号和首尾空格，避免改变真正的密码内容。
+    private static func unquoteImportedSecret(_ value: String) -> String {
+        guard value.first == "\"", value.last == "\"", value.count >= 2 else { return value }
+        let body = value.dropFirst().dropLast()
+        var result = ""
+        var iterator = body.makeIterator()
+        while let character = iterator.next() {
+            guard character == "\"" else {
+                result.append(character)
+                continue
+            }
+            guard iterator.next() == "\"" else { return value }
+            result.append("\"")
+        }
+        return result
     }
 
     private static func supplement(_ row: inout ProfileImportRow, account incoming: ProfilePlatformAccount,

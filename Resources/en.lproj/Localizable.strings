@@ -968,6 +968,7 @@
 "搜索环境" = "Search profiles";
 "组合筛选（%lld）" = "Filter rules (%lld)";
 "拖动调整列顺序" = "Drag to reorder columns";
+"拖动调整列宽" = "Drag to resize column";
 "恢复默认布局" = "Restore default layout";
 "全部选中" = "All selected";
 "部分选中" = "Partially selected";

@@ -12,8 +12,10 @@ struct ProfileListView: View {
     @ObservedObject var model: ManagerModel
     @AppStorage("manager.profileList.hiddenColumns") private var hiddenColumns = ""
     @AppStorage("manager.profileList.columnOrder") private var columnOrder = ""
+    @AppStorage("manager.profileList.columnWidths") private var columnWidths = ProfileListColumnWidths()
     @AppStorage("manager.profileList.showID") private var showID = false
     @AppStorage("manager.profileList.rowHeight") private var rowHeight = 44
+    @GestureState private var columnDrag: (column: ProfileListColumn, translation: CGFloat)?
     @State private var showSettings = false
     @State private var showFilters = false
     @State private var quickEdit: QuickEditTarget?
@@ -66,16 +68,14 @@ struct ProfileListView: View {
             actions(checked).padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
             GeometryReader { outer in
-                let displayed = columns
-                let minimumWidth = displayed.reduce(CGFloat.zero) { $0 + $1.minimumWidth }
-                let dataWidth = max(minimumWidth, outer.size.width - selectionWidth - actionsWidth)
-                let width = dataWidth + selectionWidth + actionsWidth
+                let fixedWidth = selectionWidth + actionsWidth
+                let displayed = columnWidths.layout(columns, availableWidth: outer.size.width - fixedWidth, drag: columnDrag)
+                let width = max(outer.size.width, displayed.reduce(fixedWidth) { $0 + $1.width })
                 ScrollView(.horizontal) {
                     GeometryReader { inner in
                         let offset = min(max(0, -inner.frame(in: .named("profileTable")).minX), width - outer.size.width)
                         VStack(spacing: 0) {
-                            header(visible, columns: displayed, scale: dataWidth / minimumWidth,
-                                   offset: offset, viewport: outer.size.width)
+                            header(visible, columns: displayed, offset: offset, viewport: outer.size.width)
                             Divider()
                             if visible.isEmpty {
                                 emptyList.frame(width: outer.size.width, height: max(0, outer.size.height - 36))
@@ -86,7 +86,7 @@ struct ProfileListView: View {
                                         LazyVStack(spacing: 0) {
                                             ForEach(visible) { row in
                                                 profileRow(row, ids: ids, columns: displayed,
-                                                           scale: dataWidth / minimumWidth, offset: offset, viewport: outer.size.width)
+                                                           offset: offset, viewport: outer.size.width)
                                                     .id(row.id)
                                             }
                                         }
@@ -282,6 +282,7 @@ struct ProfileListView: View {
                 hiddenColumns = ""
                 showID = false
                 columnOrder = ""
+                columnWidths = ProfileListColumnWidths()
                 rowHeight = 44
             }
         }.padding(16).frame(width: 250)
@@ -325,7 +326,23 @@ struct ProfileListView: View {
         }
     }
 
-    private func header(_ visible: [ProfileListRow], columns: [ProfileListColumn], scale: CGFloat,
+    private func resizeHandle(_ item: ProfileListColumnWidths.Item) -> some View {
+        Divider().frame(height: 16).frame(width: 10, height: 34)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if !inside { NSCursor.pop() }
+                else if #available(macOS 15, *) { NSCursor.columnResize.push() }
+                else { NSCursor.resizeLeftRight.push() }
+            }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($columnDrag) { value, drag, _ in
+                    drag = (item.id, value.translation.width)
+                }
+                .onEnded { value in columnWidths.resize(item, by: value.translation.width) })
+            .help("拖动调整列宽")
+    }
+
+    private func header(_ visible: [ProfileListRow], columns: [ProfileListColumnWidths.Item],
                         offset: CGFloat, viewport: CGFloat) -> some View {
         let all = !visible.isEmpty && visible.allSatisfy { model.profileList.checked.contains($0.id) }
         let any = visible.contains { model.profileList.checked.contains($0.id) }
@@ -337,18 +354,22 @@ struct ProfileListView: View {
         }
         let background = Color(nsColor: .windowBackgroundColor)
         return HStack(spacing: 0) {
-            ForEach(columns, id: \.self) { column in
-                Button { model.profileList.sort(by: column) } label: {
-                    HStack(spacing: 3) {
-                        Text(column.title)
-                        if model.profileList.sortColumn == column {
-                            Image(systemName: model.profileList.ascending ? "chevron.up" : "chevron.down").font(.caption2)
-                        }
-                    }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain).frame(width: column.minimumWidth * scale)
+            ForEach(columns) { item in
+                HStack(spacing: 0) {
+                    Button { model.profileList.sort(by: item.id) } label: {
+                        HStack(spacing: 3) {
+                            Text(item.id.title)
+                            if model.profileList.sortColumn == item.id {
+                                Image(systemName: model.profileList.ascending ? "chevron.up" : "chevron.down").font(.caption2)
+                            }
+                        }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    resizeHandle(item)
+                }.frame(width: item.width)
             }
         }
         .padding(.leading, selectionWidth).padding(.trailing, actionsWidth)
+        .frame(minWidth: viewport, alignment: .leading)
         .frame(height: 34).background(background)
         .overlay(alignment: .leading) {
             Toggle(sources: selection, isOn: \.self) { Text("全选") }
@@ -368,18 +389,19 @@ struct ProfileListView: View {
         }.font(.callout.weight(.medium)).foregroundStyle(.secondary)
     }
 
-    private func profileRow(_ row: ProfileListRow, ids: [UUID], columns: [ProfileListColumn],
-                            scale: CGFloat, offset: CGFloat, viewport: CGFloat) -> some View {
+    private func profileRow(_ row: ProfileListRow, ids: [UUID], columns: [ProfileListColumnWidths.Item],
+                            offset: CGFloat, viewport: CGFloat) -> some View {
         let profile = row.profile
         let checked = model.profileList.checked.contains(row.id)
         let background = rowBackground(checked: checked, hovered: hoveredRow == row.id)
         return HStack(spacing: 0) {
-            ForEach(columns, id: \.self) { column in
-                cell(column, row: row, ids: ids).lineLimit(1).padding(.trailing, 7)
-                    .frame(width: column.minimumWidth * scale, alignment: .leading)
+            ForEach(columns) { item in
+                cell(item.id, row: row, ids: ids).lineLimit(1).padding(.trailing, 7)
+                    .frame(width: item.width, alignment: .leading).clipped()
             }
         }
         .padding(.leading, selectionWidth).padding(.trailing, actionsWidth)
+        .frame(minWidth: viewport, alignment: .leading)
         .frame(height: CGFloat(rowHeight))
         .background {
             background.contentShape(Rectangle()).onTapGesture { select(row.id, among: ids, checkbox: false) }

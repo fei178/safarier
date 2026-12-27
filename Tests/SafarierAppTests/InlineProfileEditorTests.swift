@@ -466,6 +466,38 @@ final class InlineProfileEditorTests: XCTestCase {
         XCTAssertEqual(columns.count, ProfileListColumn.allCases.count)
     }
 
+    func testColumnDragUsesDisplayedWidthWithoutMovingOtherColumns() {
+        let columns: [ProfileListColumn] = [.number, .name, .notes]
+        let scaled = columns.map { $0.defaultWidth * 2 }
+        let available = scaled.reduce(0, +)
+        var widths = ProfileListColumnWidths()
+        XCTAssertEqual(widths.layout(columns, availableWidth: available).map(\.width), scaled)
+
+        let preview = widths.layout(columns, availableWidth: available, drag: (.name, 180))
+        XCTAssertEqual(preview.map(\.width), [scaled[0], scaled[1] + 180, scaled[2]])
+        widths.resize(preview[1], by: 180)
+        XCTAssertEqual(widths.layout(columns, availableWidth: available).map(\.width), preview.map(\.width))
+
+        let narrow = widths.layout(columns, availableWidth: 0, drag: (.notes, -500))
+        XCTAssertEqual(narrow.map(\.width), [columns[0].defaultWidth, scaled[1] + 180, columns[2].minimumWidth])
+    }
+
+    func testColumnWidthsFollowColumnsAcrossHidingReorderingAndReset() {
+        var widths = ProfileListColumnWidths()
+        let columns: [ProfileListColumn] = [.name, .notes]
+        let initial = widths.layout(columns, availableWidth: 0)
+        widths.resize(initial[0], by: 210)
+        widths.resize(initial[1], by: -30)
+
+        let restored = ProfileListColumnWidths(rawValue: widths.rawValue)
+        let name = initial[0].width + 210
+        let notes = initial[1].width - 30
+        XCTAssertEqual(restored.layout([.name], availableWidth: 800).map(\.width), [name])
+        XCTAssertEqual(restored.layout([.notes, .name], availableWidth: 800).map(\.width), [notes, name])
+        widths = ProfileListColumnWidths()
+        XCTAssertEqual(widths.layout(columns, availableWidth: 0).map(\.width), columns.map(\.defaultWidth))
+    }
+
     func testNumberColumnSortsNumericallyAndFiltersByNumber() {
         let rows = [10, 2, 0].map {
             ProfileListRow(profile: Profile(name: "Sample", mode: .ephemeral), number: $0, state: .stopped, outbound: "")

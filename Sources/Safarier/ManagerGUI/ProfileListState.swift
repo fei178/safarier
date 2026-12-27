@@ -30,7 +30,7 @@ enum ProfileListColumn: String, CaseIterable {
         }
     }
 
-    var minimumWidth: CGFloat {
+    var defaultWidth: CGFloat {
         switch self {
         case .number: return 76
         case .name: return 136
@@ -41,6 +41,52 @@ enum ProfileListColumn: String, CaseIterable {
         case .created: return 105
         case .id: return 128
         }
+    }
+
+    // 账号列还要容纳平台菜单、复制和编辑按钮。
+    var minimumWidth: CGFloat { self == .platform ? 120 : 60 }
+}
+
+struct ProfileListColumnWidths: RawRepresentable {
+    private var widths: [ProfileListColumn: Int] = [:]
+
+    init(rawValue: String = "") {
+        for entry in rawValue.split(separator: ",") {
+            let pair = entry.split(separator: ":")
+            if pair.count == 2, let column = ProfileListColumn(rawValue: String(pair[0])), let width = Int(pair[1]) {
+                widths[column] = width
+            }
+        }
+    }
+
+    var rawValue: String {
+        ProfileListColumn.allCases.compactMap { column in
+            widths[column].map { "\(column.rawValue):\($0)" }
+        }.joined(separator: ",")
+    }
+
+    struct Item: Identifiable {
+        let id: ProfileListColumn
+        let initialWidth: CGFloat
+        let translation: CGFloat
+
+        var width: CGFloat { resized(by: translation) }
+        func resized(by delta: CGFloat) -> CGFloat { max(id.minimumWidth, initialWidth + delta) }
+    }
+
+    func layout(_ columns: [ProfileListColumn], availableWidth: CGFloat,
+                drag: (column: ProfileListColumn, translation: CGFloat)? = nil) -> [Item] {
+        // 只用默认宽度计算比例，否则拖动时前面的列也会移动。
+        let scale = max(1, availableWidth / columns.reduce(CGFloat.zero) { $0 + $1.defaultWidth })
+        return columns.map { column in
+            let width = widths[column].map { CGFloat($0) } ?? column.defaultWidth * scale
+            let translation: CGFloat = if let drag, drag.column == column { drag.translation } else { 0 }
+            return Item(id: column, initialWidth: width, translation: translation)
+        }
+    }
+
+    mutating func resize(_ item: Item, by delta: CGFloat) {
+        widths[item.id] = Int(item.resized(by: delta).rounded())
     }
 }
 

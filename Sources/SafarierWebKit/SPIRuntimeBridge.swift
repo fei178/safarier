@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SafarierCore
 import SafarierObjCSupport
 
@@ -85,8 +85,26 @@ enum SPIRuntimeBridge {
         return result(status, detail) { () }
     }
 
+    typealias DisplayReadback = (screen: SFRDisplayReadback, videoRange: String)
+
+    @MainActor
+    static func readDisplay() -> Result<DisplayReadback, SPICallFailure> {
+        var screen = SFRDisplayReadback()
+        var videoRange: NSString = ""
+        var detail: NSString?
+        let status = SFRReadDisplay(&screen, &videoRange, &detail)
+        return result(status, detail) { (screen, videoRange as String) }
+    }
+
     static func hostVisibleFrame() -> CGRect {
         SFRHostVisibleFrame()
+    }
+
+    @MainActor
+    static func displayWorkAreas(for screen: NSScreen) -> (host: CGRect, target: CGRect)? {
+        var host = CGRect.zero, target = CGRect.zero
+        guard SFRDisplayWorkAreas(screen, &host, &target) else { return nil }
+        return (host, target)
     }
 
     static func removeDisplayOverride() {

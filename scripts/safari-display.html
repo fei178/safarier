@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Safari · 显示校准 / Display calibration</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui; }
+  body { max-width: 42rem; margin: 4vh auto; padding: 0 1em; }
+  button { font: inherit; padding: .4em 1em; }
+  pre { user-select: all; }
+</style>
+<h1>Safari · 显示校准 / Display calibration</h1>
+<p>仅在此页显示读数，不保存或上传。按贡献指南核对空白条件后再收录。<br>
+Local draft only. Nothing is saved or sent. Review the missing conditions before use.</p>
+<button type="button">测量当前窗口 / Measure this window</button>
+<pre></pre>
+<script>
+  document.querySelector('button').onclick = () => {
+    const media = (name, base, high) => matchMedia(`(${name}: ${high})`).matches ? true
+      : matchMedia(`(${name}: ${base})`).matches ? false : null;
+    const draft = {
+      source: 'targetSafari', reviewed: false, model: '', display: '', logicalSize: [], workspace: [],
+      macOS: '', macOSBuild: '', safariVersion: '', webKitBuild: '', webKitEvidence: '',
+      mode: null, advancedPrivacy: null, fullScreen: null, toolbarVisible: null,
+      viewport: [innerWidth, innerHeight], outer: [outerWidth, outerHeight],
+      screen: [screen.width, screen.height], available: [screen.availWidth, screen.availHeight],
+      dpr: devicePixelRatio, colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth,
+      p3: media('color-gamut', 'srgb', 'p3'), hdr: media('dynamic-range', 'standard', 'high'),
+      maxEDR: null, currentEDR: null
+    };
+    document.querySelector('pre').textContent = JSON.stringify([draft], null, 2);
+  };
+</script>
+</html>

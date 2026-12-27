@@ -235,6 +235,22 @@ final class SPIPrivacyAdapterTests: XCTestCase {
     // MARK: - 单次导航
 
     /// 4 参数导航决策回调交来的 preferences：缺位就补上并回读，不记诊断（每次导航都走）。
+    func testNavigationPrivacyRequiresConsistentReadback() {
+        func read(_ preferences: NSObject) -> Bool? {
+            SPIPrivacyAdapter.navigationPrivacyEnabled(preferences, symbols: mockSymbols)
+        }
+        let mask = SPIPrivacyAdapter.fingerprintingPolicyMask
+        XCTAssertEqual(read(EngineLikePolicyPreferences(stored: mask)), true)
+        XCTAssertEqual(read(FakePolicyPreferences(stored: mask)), true)
+        XCTAssertEqual(read(EngineLikePolicyPreferences(stored: 0x2)), false)
+        XCTAssertNil(read(EngineLikePolicyPreferences(stored: mask & ~0x1)))
+        let off = SwitchOffPolicyPreferences()
+        off.stored = mask
+        XCTAssertNil(read(off))
+        XCTAssertNil(read(ThrowingSwitchPolicyPreferences()))
+        XCTAssertNil(read(EmptyObject()))
+    }
+
     func testNavigationPreferencesGetMaskWithoutDiagnostics() {
         let diagnostics = SPIDiagnostics()
         let navigation = EngineLikePolicyPreferences(stored: 0x2)

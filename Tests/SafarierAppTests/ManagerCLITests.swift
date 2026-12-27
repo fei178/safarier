@@ -1,10 +1,98 @@
 import XCTest
 import SafarierCore
+import SafarierWebKit
 @testable import Safarier
 
 /// 命令行 `--lang` / `--tz` 的来源选项和自定义值。
 @MainActor
 final class ManagerCLITests: XCTestCase {
+    func testDeviceCheckAcceptsOnlyAnOptionalPreset() throws {
+        XCTAssertNil(try ManagerCLI.checkModel([]))
+        for model in MacDeviceModel.presets {
+            XCTAssertEqual(try ManagerCLI.checkModel([model.id]), model)
+        }
+        for args in [["none"], ["unknown"], ["--url", "about:blank"], ["--proxy", "test"], ["--profile", "test"],
+                     [MacDeviceModel.macBookAir13M2.id, "--spi", "none"], [UUID().uuidString]] {
+            XCTAssertEqual(ManagerCLI.run(["device", "check"] + args), 64)
+        }
+        XCTAssertTrue(ManagerCLI.usage.contains("safarier device check [MODEL]"))
+    }
+
+    func testDeviceCalibrationRequiresReviewedSafariAndExactConditions() throws {
+        let model = MacDeviceModel.macBookAir13M2
+        let viewport = CGSize(width: 1000, height: 650)
+        let window = DeviceCheck.WindowMeasurement(frame: CGRect(x: 0, y: 0, width: 1000, height: 702), viewport: viewport,
+                                                    toolbarVisible: true, fullScreen: false, inWorkspace: true)
+        let page = ["viewport": [1000, 650]]
+        // 仅验证匹配规则的临时夹具，不随项目发布为真机数据。
+        let sample: [String: Any] = [
+            "reviewed": true, "source": "targetSafari", "webKitEvidence": "safariProcess", "model": model.id,
+            "macOS": "26.2.0", "macOSBuild": "test-build", "safariVersion": "26.2", "webKitBuild": "21623.1.11.2",
+            "display": "builtIn", "logicalSize": [model.screenWidth, model.screenHeight], "workspace": [model.availWidth, model.availHeight],
+            "mode": "ephemeral", "toolbarVisible": true, "fullScreen": false, "advancedPrivacy": true, "viewport": page["viewport"]!,
+            "dpr": model.scale, "p3": true, "screen": [model.screenWidth, model.screenHeight], "colorDepth": 24,
+        ]
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        func reference(_ overrides: [String: Any] = [:], loaded: String? = "21623.1.11.2", privacy: Bool? = true) throws
+            -> (status: [String: String], samples: [SafariDisplaySample]) {
+            let data = try JSONSerialization.data(withJSONObject: [sample.merging(overrides) { _, new in new }])
+            try data.write(to: file)
+            let baseline = SafarierWebKitInfo.engineBaseline(loadedWebKit: loaded, installedSafari: "26.2", safariStagedWebKit: "21623.1.11.2")
+            let result = DeviceCheck.reference(model: model, baseline: baseline, macOS: "26.2.0", build: "test-build",
+                                               window: window, privacy: privacy, page: page, path: file.path)
+            XCTAssertEqual(try Data(contentsOf: file), data)
+            return result
+        }
+        let exact = try reference()
+        XCTAssertEqual(exact.status["status"], "matchingSample")
+        XCTAssertEqual(exact.samples.count, 1)
+        for (key, value) in ["source": "specification", "reviewed": false, "webKitEvidence": "stagedFramework",
+                             "model": MacDeviceModel.macStudioM2Ultra.id, "mode": "persistent", "advancedPrivacy": false,
+                             "fullScreen": true, "toolbarVisible": false, "display": "external", "logicalSize": [1000, 800],
+                             "workspace": [1000, 750], "viewport": [800, 600], "macOS": "26.2.1"] as [String: Any] {
+            XCTAssertTrue(try reference([key: value]).samples.isEmpty, key)
+        }
+        XCTAssertEqual(try reference(["macOSBuild": "new-build"]).status["reason"], "systemBuildMismatch")
+        XCTAssertEqual(try reference(loaded: "21623.1.11.3").status["reason"], "webKitBuildMismatch")
+        XCTAssertEqual(try reference(loaded: nil).status["reason"], "missingBuildEvidence")
+        XCTAssertEqual(try reference(privacy: nil).status["reason"], "unverifiedConditions")
+        XCTAssertEqual(try reference(["dpr": "invalid"]).status["reason"], "invalidSampleFile")
+
+        let observed: [String: Any] = ["screen": [model.screenWidth, model.screenHeight], "dpr": Double(model.scale),
+                                       "p3": false, "hdr": false, "colorDepth": 24, "pixelDepth": 24]
+        let checks = ["screen": "privacyWindowSize", "dpr": "match", "p3": "different", "hdr": "match", "colorDepth": "internallyConsistent"]
+        let safari = DeviceCheck.compareSafari(exact.samples, page: observed, checks: checks)
+        XCTAssertEqual(safari, ["dpr": "match", "p3": "different", "colorDepth": "match"])
+        let converged = try reference(["outer": observed["screen"]!])
+        let geometry = DeviceCheck.compareSafari(converged.samples, page: observed, checks: ["screen": "match"])
+        XCTAssertEqual(geometry["screen"], "unverifiedUnderPrivacy")
+        let conflict = try reference(["dpr": 1])
+        let combined = DeviceCheck.compareSafari(conflict.samples + exact.samples, page: observed, checks: checks)
+        XCTAssertEqual(combined["dpr"], "conflictingSamples")
+        let native = ["screen": ["status": "installedOnly"], "p3": ["status": "readbackMatch"]]
+        let levels = DeviceCheck.levels(specification: sample, native: native, checks: checks, safari: safari)
+        XCTAssertEqual(levels["screen"], "specification")
+        XCTAssertEqual(levels["p3"], "nativeVerified")
+        XCTAssertEqual(levels["dpr"], "safariVerified")
+        XCTAssertEqual(levels["hdr"], "pageVerified")
+        XCTAssertEqual(levels["colorDepth"], "safariVerified")
+        XCTAssertNil(levels["pixelDepth"])
+    }
+
+    func testDeviceGeometryDistinguishesReadbackFromPrivacyConvergence() {
+        let target = ["screen": [1680, 1050], "available": [1680, 1025]]
+        let frame = CGSize(width: 900, height: 700)
+        func check(_ screen: [Int], privacy: Bool?) -> String? {
+            DeviceCheck.checks(page: ["screen": screen], expected: target, frame: frame, viewport: frame, privacy: privacy)["screen"]
+        }
+        XCTAssertEqual(check([1680, 1050], privacy: true), "match")
+        XCTAssertEqual(check([900, 700], privacy: true), "privacyWindowSize")
+        XCTAssertEqual(check([1000, 600], privacy: true), "unverifiedUnderPrivacy")
+        XCTAssertEqual(check([1680, 1050], privacy: nil), "privacyUnknown")
+        XCTAssertEqual(check([1000, 600], privacy: false), "different")
+    }
+
     func testLanguageOption() {
         for raw in ["proxy", "auto", "PROXY"] {
             let option = ManagerCLI.parseLanguageOption(raw)

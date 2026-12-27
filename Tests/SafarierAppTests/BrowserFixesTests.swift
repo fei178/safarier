@@ -3,7 +3,7 @@ import AppKit
 import Network
 import WebKit
 import SafarierCore
-import SafarierWebKit
+@testable import SafarierWebKit
 @testable import Safarier
 
 /// Round 3 浏览窗口修复：网页打开的视图不抢地址栏、target=_blank 走 createWebViewWith、源代码窗口、标签选中、
@@ -517,6 +517,226 @@ final class BrowserFixesTests: XCTestCase {
         XCTAssertFalse(popupWindow.webView.isInspectable)
     }
 
+    func testAirOnLargeHostFitsTargetWorkspaceWithoutDegradation() {
+        let model = MacDeviceModel.macBookAir13M2
+        let fit = BrowserSession.ViewportFit.estimated(for: model, host: CGSize(width: 3008, height: 1667))
+        XCTAssertEqual(fit.actual.height + BrowserWindowController.chromeHeight, CGFloat(model.availHeight))
+        XCTAssertLessThan(fit.actual.width, model.viewportSize.width)
+        XCTAssertFalse(fit.isScaled, "适配目标机型工作区不是宿主降级")
+    }
+
+    func testWindowViewportConstraintsAndRounding() {
+        let chrome = CGSize(width: 2, height: 61)
+        for model in MacDeviceModel.presets {
+            let target = BrowserSession.ViewportFit.estimated(for: model, host: .zero, chrome: chrome).target
+            XCTAssertLessThanOrEqual(target.width + chrome.width, model.availableSize.width, model.id)
+            XCTAssertLessThanOrEqual(target.height + chrome.height, model.availableSize.height, model.id)
+            XCTAssertLessThanOrEqual(target.width, model.viewportSize.width, model.id)
+            let exact = CGSize(width: target.width + chrome.width, height: target.height + chrome.height)
+            XCTAssertFalse(BrowserSession.ViewportFit.estimated(for: model, host: exact, chrome: chrome).isScaled, model.id)
+            let host = CGSize(width: 920, height: 700)
+            let fit = BrowserSession.ViewportFit.estimated(for: model, host: host, chrome: chrome)
+            XCTAssertTrue(fit.isScaled, model.id)
+            XCTAssertEqual(fit.target, target)
+            XCTAssertEqual(fit.actual, model.viewport(fitting: CGSize(width: 918, height: 639)))
+        }
+    }
+
+    func testWindowFrameUsesTheCurrentDisplaysWorkArea() {
+        let host = CGRect(x: -1920, y: 85, width: 1920, height: 965)
+        let target = CGRect(origin: .zero, size: MacDeviceModel.macBookAir13M2.availableSize)
+        func converted(_ rect: CGRect) -> CGRect {
+            BrowserWindowController.windowFrame(rect, from: host, to: target)
+        }
+        let initial = CGRect(x: -1627, y: 119, width: 1333, height: 919)
+        XCTAssertEqual(converted(initial), CGRect(x: 68, y: 0, width: 1333, height: 919))
+        for size in [CGSize(width: 630, height: 472), CGSize(width: 630.5, height: 472.5)] {
+            let popup = CGRect(origin: CGPoint(x: host.maxX - size.width, y: host.minY), size: size)
+            let placed = converted(popup)
+            XCTAssertEqual(placed.maxX, target.maxX)
+            XCTAssertEqual(placed.minY, target.minY)
+            XCTAssertEqual(placed.size, size)
+            let moved = popup.offsetBy(dx: 50, dy: 0)
+            XCTAssertEqual(converted(moved), moved, "不约束用户移出工作区的窗口")
+        }
+        XCTAssertEqual(converted(host), host, "大于目标的窗口保留原始外框")
+        let large = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        XCTAssertEqual(BrowserWindowController.windowFrame(host, from: host, to: large),
+                       CGRect(x: 320, y: 475, width: 1920, height: 965))
+    }
+
+    func testDeviceCascadeFitsNewWindowsWithoutMovingOpener() throws {
+        let model = MacDeviceModel.macBookPro16M3Max
+        let dev = try Self.makeSession(Profile(name: "cascade", mode: .ephemeral, deviceModel: model.id))
+        defer { for controller in dev.openControllers { controller.window.close() } }
+        let opener = dev.openWindow(url: nil, background: true).window
+        let host = DeviceSimulation.hostVisibleFrame
+        opener.setContentSize(CGSize(width: 720, height: 460))
+        opener.setFrameOrigin(CGPoint(x: host.maxX - opener.frame.width, y: host.minY))
+        let original = opener.frame
+        let next = dev.openWindow(url: nil, background: true)
+        XCTAssertEqual(opener.frame, original)
+        XCTAssertTrue(host.contains(next.window.frame), "\(next.window.frame) 不在 \(host) 内")
+        XCTAssertEqual(next.webView.bounds.size, next.viewportFit?.actual)
+    }
+
+    func testDevicePopupFitsRequestedSizePerAxis() throws {
+        let model = MacDeviceModel.macBookAir13M2
+        let dev = try Self.makeSession(Profile(name: "popup", mode: .ephemeral, deviceModel: model.id))
+        defer { for controller in dev.openControllers { controller.window.close() } }
+        let host = DeviceSimulation.hostVisibleFrame
+        let limit = CGSize(width: min(host.width, model.availableSize.width), height: min(host.height, model.availableSize.height))
+        for request in [CGSize(width: 630, height: 420), CGSize(width: limit.width + 100, height: 420),
+                        CGSize(width: 630, height: limit.height + 100), model.screenSize] {
+            let popup = dev.openWindow(url: nil, configuration: dev.configuration, contentSize: request, background: true)
+            popup.window.layoutIfNeeded()
+            let frame = popup.window.frame
+            let viewport = popup.webView.bounds.size
+            XCTAssertTrue(host.contains(frame), "\(frame) 不在 \(host) 内")
+            XCTAssertEqual(viewport.width, min(request.width, limit.width - (frame.width - viewport.width)))
+            XCTAssertEqual(viewport.height, min(request.height, limit.height - (frame.height - viewport.height)))
+            XCTAssertNil(popup.viewportFit, "弹窗不套用普通窗口的推荐视口")
+        }
+    }
+
+    func testDevicePopupFitsSmallerHostIncludingToolbar() throws {
+        let model = MacDeviceModel.macBookAir13M2
+        let dev = try Self.makeSession(Profile(name: "popup", mode: .ephemeral, deviceModel: model.id))
+        let view = BrowserWebView(frame: .zero, configuration: dev.configuration)
+        let popup = BrowserWindowController(session: dev, webView: view, contentSize: CGSize(width: 900, height: 600), isPopup: true)
+        defer { popup.window.close() }
+        let host = CGSize(width: 760, height: 500)
+        popup.fitInitialViewport(to: model, host: host)
+        XCTAssertEqual(popup.window.frame.size, host)
+        XCTAssertLessThan(view.bounds.height, host.height, "工作区还要容纳工具栏")
+        XCTAssertNil(popup.viewportFit)
+    }
+
+    func testDeviceScreenNotificationsRefreshOnlyTheAffectedWebViewsWithoutResizing() async throws {
+        let model = MacDeviceModel.macBookAir13M2
+        let dev = try Self.makeSession(Profile(name: "screens", mode: .ephemeral, deviceModel: model.id))
+        defer { for controller in dev.openControllers { controller.window.close() } }
+        let window = dev.openWindow(url: nil)
+        let fit = try XCTUnwrap(window.viewportFit)
+        let popup = dev.openWindow(url: nil, configuration: dev.configuration, contentSize: CGSize(width: 630, height: 420))
+        let tab = dev.openTab(in: popup, url: nil, background: true)
+        let system = session.openWindow(url: nil)
+        let center = NotificationCenter.default
+        func flushNotifications() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        func read(_ controller: BrowserWindowController) throws -> Double {
+            try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: controller.webView).get()
+        }
+        func expected(_ controller: BrowserWindowController) -> Double {
+            let native = controller.window.screen != nil && controller.window.backingScaleFactor == CGFloat(model.scale)
+            return native ? 0 : Double(model.scale)
+        }
+        let stale = 1.0
+        for controller in [window, popup, tab] {
+            XCTAssertEqual(try read(controller), expected(controller))
+            let device = try XCTUnwrap(try summaryJSON(controller)["device"] as? [String: Any])
+            let dpr = try XCTUnwrap(device["dpr"] as? [String: Any])
+            XCTAssertEqual(dpr["state"] as? String, "active")
+            XCTAssertEqual(dpr["status"] as? String, expected(controller) == 0 ? "nativeMatch" : "readbackMatch")
+            XCTAssertEqual(dpr["observed"] as? String, String(model.scale))
+        }
+        window.window.setContentSize(CGSize(width: 720, height: 460))
+        window.window.layoutIfNeeded()
+        // 宿主放得下时，手动调宽到超过目标工作区；屏幕通知不能再次限制弹窗。
+        let popupWidth = min(DeviceSimulation.hostVisibleFrame.width, model.availableSize.width + 50)
+        popup.window.setContentSize(CGSize(width: popupWidth, height: 440))
+        popup.window.layoutIfNeeded()
+        await flushNotifications()
+        XCTAssertEqual(popup.webView.bounds.width, popupWidth)
+        let frames = [window, popup, tab].map { $0.window.frame }
+        let initialState = window.report[.deviceModel]
+        window.recordDeviceState(.degraded("stale"), fit: fit)
+        for controller in [window, popup, tab, system] {
+            try SPIRuntimeBridge.setDouble(stale, DeviceSimulation.setter, on: controller.webView).get()
+        }
+        center.post(name: NSWindow.didChangeScreenNotification, object: window.window)
+        await flushNotifications()
+        XCTAssertEqual(try read(window), expected(window))
+        XCTAssertEqual(window.report[.deviceModel], initialState)
+        XCTAssertEqual(try read(popup), stale)
+        XCTAssertEqual(try read(tab), stale)
+        center.post(name: NSWindow.didChangeBackingPropertiesNotification, object: popup.window)
+        await flushNotifications()
+        XCTAssertEqual(try read(popup), expected(popup))
+        XCTAssertEqual(try read(tab), stale)
+
+        // 拔屏时未必每个窗口都收到自己的 didChangeScreen，后台标签也要重检。
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        await flushNotifications()
+        XCTAssertEqual(try read(tab), expected(tab))
+        XCTAssertEqual(try read(system), stale)
+        XCTAssertNil(system.pixelRatio)
+        XCTAssertEqual(window.viewportFit, fit)
+        XCTAssertNil(popup.viewportFit)
+        XCTAssertNil(tab.viewportFit)
+        XCTAssertEqual([window, popup, tab].map { $0.window.frame }, frames)
+
+        try SPIRuntimeBridge.setDouble(stale, DeviceSimulation.setter, on: tab.webView).get()
+        center.post(name: NSWindow.didChangeScreenNotification, object: tab.window)
+        tab.window.close()
+        center.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        await flushNotifications()
+        XCTAssertEqual(try read(tab), stale, "关闭时已排队的更新也应失效")
+    }
+
+    func testDeviceLogAfterClosingTab() throws {
+        let profile = Profile(name: "log", mode: .ephemeral, deviceModel: MacDeviceModel.macBookPro16M3Max.id)
+        let dev = try Self.makeSession(profile)
+        defer { for controller in dev.openControllers { controller.window.close() } }
+        let window = dev.openWindow(url: nil, background: true)
+        let tab = dev.openTab(in: window, url: nil, background: true)
+        // 不依赖测试机的屏幕大小：普通窗口受限，而标签只记录自己的像素比状态。
+        window.recordDeviceState(.degraded("host"), fit: nil)
+        tab.recordDeviceState(.active("tab"), fit: nil)
+        _ = dev.capabilityLogLines(for: tab.report)
+        tab.window.close()
+        XCTAssertTrue(dev.openControllers.last === window)
+        XCTAssertEqual(dev.capabilityLogLines(for: window.report), ["deviceModel: degraded — host"])
+        XCTAssertTrue(dev.capabilityLogLines(for: window.report).isEmpty)
+    }
+
+    func testDeviceSummaryBelongsToEachWindowAndWebView() throws {
+        let model = MacDeviceModel.macBookAir13M2
+        let dev = try Self.makeSession(Profile(name: "fit", mode: .ephemeral, deviceModel: model.id))
+        defer { for controller in dev.openControllers { controller.window.close() } }
+        let first = dev.openWindow(url: nil)
+        let fit = try XCTUnwrap(first.viewportFit)
+        XCTAssertEqual(fit.actual, first.webView.bounds.size)
+        XCTAssertLessThanOrEqual(first.window.frame.height, model.availableSize.height)
+        XCTAssertLessThanOrEqual(first.window.frame.height, DeviceSimulation.hostVisibleFrame.height)
+        first.recordDeviceState(.unavailable("first-only"), fit: fit)
+        let second = dev.openWindow(url: nil)
+        let popupSize = CGSize(width: 630, height: 420)
+        let popup = dev.openWindow(url: nil, configuration: dev.configuration, contentSize: popupSize)
+        XCTAssertEqual(popup.window.contentLayoutRect.size, popupSize)
+        let tab = dev.openTab(in: second, url: nil)
+        for controller in [second, popup, tab] {
+            XCTAssertFalse(controller.sanitizedDiagnosticsSummary().contains("first-only"))
+        }
+        for controller in [popup, tab] {
+            let device = try XCTUnwrap(try summaryJSON(controller)["device"] as? [String: Any])
+            XCTAssertTrue(device["newWindowViewport"] is NSNull)
+        }
+        first.window.setContentSize(CGSize(width: 720, height: 460))
+        first.window.layoutIfNeeded()
+        XCTAssertEqual(first.viewportFit, fit)
+        let summary = try summaryJSON(first)
+        XCTAssertTrue(first.sanitizedDiagnosticsSummary().contains("first-only"))
+        XCTAssertEqual((summary["window"] as? [String: Any])?["webViewViewport"] as? [Int], [720, 460])
+        XCTAssertEqual((summary["device"] as? [String: Any])?["newWindowViewport"] as? [Int], [Int(fit.actual.width), Int(fit.actual.height)])
+        let system = session.openWindow(url: nil)
+        XCTAssertNil(system.viewportFit)
+        XCTAssertTrue(try summaryJSON(system)["device"] is NSNull)
+    }
+
     /// 选了机型、窗口因屏幕放不下被等比缩小时，能力报告马上写明目标视口和实际视口（deviceModel 降为 degraded），
     /// 诊断摘要里也有两组尺寸；没缩放时保持机型模拟原来的结论。
     func testDeviceViewportScalingIsReported() throws {
@@ -528,9 +748,9 @@ final class BrowserFixesTests: XCTestCase {
 
         let target = model.viewportSize
         let actual = CGSize(width: (target.width * 0.75).rounded(.down), height: (target.height * 0.75).rounded(.down))
-        devSession.recordViewportFit(.init(target: target, actual: actual))
-        guard case .degraded(let text) = devSession.report[.deviceModel] else {
-            return XCTFail("缩放后应为 degraded：\(devSession.report[.deviceModel].summary)")
+        controller.recordDeviceState(.active("模拟"), fit: .init(target: target, actual: actual))
+        guard case .degraded(let text) = controller.report[.deviceModel] else {
+            return XCTFail("缩放后应为 degraded：\(controller.report[.deviceModel].summary)")
         }
         XCTAssertTrue(text.contains("目标视口 \(Int(target.width))×\(Int(target.height))"), text)
         XCTAssertTrue(text.contains("实际视口缩小为 \(Int(actual.width))×\(Int(actual.height))"), text)

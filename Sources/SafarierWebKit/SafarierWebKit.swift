@@ -51,6 +51,11 @@ public enum SafarierWebKitInfo {
         } + [(webKitPrefix: "226", safari: "27.0")]
     }()
 
+    package static func isWebKitBuild(_ value: String) -> Bool {
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count >= 3 && parts.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+    }
+
     public static func engineBaseline(
         loadedWebKit: String? = systemWebKitVersion,
         installedSafari: String? = installedSafariVersion,
@@ -63,15 +68,11 @@ public enum SafarierWebKitInfo {
         let loaded = nonEmpty(loadedWebKit)
         let installed = nonEmpty(installedSafari)
         let staged = nonEmpty(safariStagedWebKit)
-        func isBuild(_ value: String) -> Bool {
-            let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-            return parts.count >= 3 && parts.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
-        }
         let mapped = loaded.flatMap { version in
-            isBuild(version) ? knownSafariVersions.first { version.hasPrefix($0.webKitPrefix) }?.safari : nil
+            isWebKitBuild(version) ? knownSafariVersions.first { version.hasPrefix($0.webKitPrefix) }?.safari : nil
         }
         let relationship: EngineBaselineDiagnostic.Relationship
-        if let loaded, let staged, isBuild(loaded), isBuild(staged) {
+        if let loaded, let staged, isWebKitBuild(loaded), isWebKitBuild(staged) {
             relationship = loaded == staged ? .sharedEngine : .stagedEngineMismatch
         } else {
             relationship = .unverified

@@ -64,10 +64,20 @@ FOUNDATION_EXPORT SFRCallStatus SFRAllocInitWithoutArguments(NSString *className
 /// 只有 WebKit（以及测试等不在系统框架里的调用方）看到模拟的几何；AppKit 等系统框架和主程序自己的窗口布局
 /// 仍然拿到宿主机的真实屏幕，窗口居中、缩放、全屏、菜单定位不受影响。
 FOUNDATION_EXPORT SFRCallStatus SFRInstallDisplayOverride(BOOL p3, BOOL hdr, double maxHeadroom, double currentHeadroom, double screenWidth, double screenHeight, double availHeight, NSString * _Nullable * _Nullable detail);
+/// 回读当前主屏幕与对应的 AVPlayer 视频范围。主程序只会读到宿主机几何，不能当成引擎的回读。
+typedef struct {
+    NSRect frame, visibleFrame;
+    BOOL simulatedGeometry, p3;
+    double maxHeadroom, currentHeadroom;
+} SFRDisplayReadback;
+FOUNDATION_EXPORT SFRCallStatus SFRReadDisplay(SFRDisplayReadback *display, NSString * _Nonnull * _Nonnull videoRange, NSString * _Nullable * _Nullable detail);
 /// 撤销 `SFRInstallDisplayOverride`，恢复原来的实现（包括 `frame` / `visibleFrame`）。
 FOUNDATION_EXPORT void SFRRemoveDisplayOverride(void);
 /// 宿主机主屏幕真实的可用区域（不受显示器模拟影响），给窗口布局用。
 FOUNDATION_EXPORT NSRect SFRHostVisibleFrame(void);
+/// 仅在屏幕几何覆盖期间返回窗口所在宿主屏幕和目标屏幕的工作区（AppKit 坐标）。
+@class NSScreen;
+FOUNDATION_EXPORT BOOL SFRDisplayWorkAreas(NSScreen *screen, NSRect *host, NSRect *target);
 
 /// 通过原生引擎桥接设置字体允许集合，网页只能按名字使用集合内的字体。
 /// 先确认引擎导出、对象类、访问能力和类型标识全部匹配，

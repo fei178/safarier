@@ -101,12 +101,62 @@ final class LocalizationCoverageTests: XCTestCase {
         XCTAssertTrue(failures.isEmpty, "简体中文表的值必须就是键本身：\n" + failures.joined(separator: "\n"))
     }
 
+    func testDeviceAndPrivacyTranslationsKeepFormatsAndCLIHelp() throws {
+        let english = try englishTable()
+        // 直接取当前调用点，避免旧的整段帮助仍在翻译表里时漏掉新键。
+        let sources = try swiftSources()
+        var keys = Set<String>()
+        for source in sources {
+            let file = URL(fileURLWithPath: source.path).lastPathComponent
+            let sites = source.tokens.l10nTextSites + source.tokens.swiftUITextSites
+            for site in sites where containsHan(site.key) {
+                switch file {
+                case "DeviceSimulation.swift", "PrivacyReportPopover.swift": keys.insert(site.key)
+                case "ManagerCLI.swift" where site.key.contains("safarier device check"): keys.insert(site.key)
+                case "DisplayText.swift", "ProfileEditorView.swift", "ProfileEditorState.swift":
+                    if ["机型", "视口", "显示器", "内建屏", "芯片", "屏幕", "高级隐私保护", " 核 CPU", " pt"].contains(where: site.key.contains) {
+                        keys.insert(site.key)
+                    }
+                default: break
+                }
+            }
+        }
+        let help = try XCTUnwrap(keys.first { $0.contains("\n  safarier device check [MODEL]\n") })
+        func commands(_ text: String) -> [Substring] {
+            text.split(separator: "\n").filter { $0.hasPrefix("  safarier ") }
+        }
+        let expectedCommands = commands(try XCTUnwrap(english[help]))
+        for language in ["en", "ru", "tr"] {
+            let table = try stringsTable(at: Self.repositoryRoot.appendingPathComponent("Resources/\(language).lproj/Localizable.strings"))
+            for key in keys {
+                let context = "\(language)：\(key.prefix(60))"
+                guard let value = table[key] else {
+                    XCTFail("缺少翻译：\(context)")
+                    continue
+                }
+                XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containsHan(value), context)
+                let format = scanFormatSpecifiers(value)
+                XCTAssertTrue(format.invalid.isEmpty, context)
+                XCTAssertEqual(format.specifiers, scanFormatSpecifiers(key).specifiers, context)
+                if key == help {
+                    XCTAssertEqual(commands(value), expectedCommands, context)
+                    XCTAssertTrue(value.contains("\n  safarier device check [MODEL]\n"), context)
+                    XCTAssertTrue(value.contains("\ndevice check:"), context)
+                }
+            }
+        }
+    }
+
     // MARK: - 文件
 
     private func englishTable() throws -> [String: String] {
-        let data = try Data(contentsOf: Self.englishTableURL)
+        try stringsTable(at: Self.englishTableURL)
+    }
+
+    private func stringsTable(at url: URL) throws -> [String: String] {
+        let data = try Data(contentsOf: url)
         let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
-        return try XCTUnwrap(plist as? [String: String], "\(Self.englishTableURL.path) 不是字符串表")
+        return try XCTUnwrap(plist as? [String: String], "\(url.path) 不是字符串表")
     }
 
     private func generatedChineseTable() throws -> [String: String] {
@@ -278,7 +328,7 @@ private extension Array where Element == SwiftToken {
 
     /// SwiftUI 按 `LocalizedStringKey` 字面量查表的入口。只收单个字面量；插值和非字面量不在这里管。
     var swiftUITextSites: [LocalizationSite] {
-        let initializers: Set<String> = ["Text", "Button", "Label", "Section", "Toggle", "Picker", "ContentUnavailableView"]
+        let initializers: Set<String> = ["Text", "Button", "Label", "LabeledContent", "Section", "Toggle", "Picker", "ContentUnavailableView"]
         let modifiers: Set<String> = ["help", "navigationTitle"]
         var sites: [LocalizationSite] = []
         for index in indices {

@@ -24,7 +24,7 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     let accent: NSColor
     let startPageDetails: [String]
     let downloads = DownloadsController()
-    private(set) var report: PrivacyCapabilityReport
+    let report: PrivacyCapabilityReport
     /// 网页打开的弹窗建 WebView 前补齐页面级隐私设置（本会话实际生效的那一套，见 `WebViewConfigurationFactory.Output.preparePopup`）。
     private let preparePopup: @MainActor (WKWebViewConfiguration) -> PrivacyCapabilityReport
     /// 4 参数导航决策回调放行前，在单次导航的 WKWebpagePreferences 上确保高级隐私保护位（同一个隐私适配器）。
@@ -32,15 +32,11 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 最近一个弹窗配置上的落实情况（测试和诊断用）。
     private(set) var lastPopupReport: PrivacyCapabilityReport?
     private let deviceSimulation: DeviceSimulation?
-    /// 第一次给 WebView 套机型模拟的结果；和 `viewportFit` 合起来决定能力报告里的 deviceModel。
-    private var deviceSimulationState: CapabilityState?
-    /// 选了机型时，最近一次新窗口的目标视口和实际视口（屏幕放不下时等比缩小）。
-    private(set) var viewportFit: ViewportFit?
     private var controllers: [BrowserWindowController] = []
     private var extensionWindows: [BrowserExtensionWindow] = []
     private weak var activeExtensionTab: BrowserWindowController?
     private var sourceWindows: [PageSourceWindowController] = []
-    private var reportPrinted = false
+    private var lastLoggedDeviceState: CapabilityState?
     var dockIcon: NSImage?
     private var didFinishLaunching = false
     private var pendingStartup: (urls: [URL], background: Bool, info: ProfileStartInfo?)?
@@ -190,7 +186,13 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     func openWindow(url: URL?, configuration popupConfiguration: WKWebViewConfiguration? = nil, contentSize: NSSize? = nil, background: Bool = false) -> BrowserWindowController {
         // 级联的参照窗口要在新窗口建出来之前取；当前是源代码窗口时退回最前面的浏览窗口，一个都没有就居中。
         let anchor = (keyController ?? frontmostController)?.window
-        let controller = makeController(configuration: popupConfiguration, contentSize: contentSize ?? newWindowContentSize())
+        let host = anchor?.screen.flatMap { DeviceSimulation.displayWorkAreas(for: $0)?.host.size }
+        let model = contentSize == nil && popupConfiguration == nil ? device : nil
+        let size = contentSize ?? model.map { ViewportFit.estimated(for: $0, host: host).actual } ?? newWindowContentSize()
+        let controller = makeController(configuration: popupConfiguration, contentSize: size)
+        if let device, popupConfiguration != nil || contentSize == nil {
+            controller.fitInitialViewport(to: device, host: host)
+        }
         if let anchor {
             controller.window.setFrameTopLeftPoint(anchor.cascadeTopLeft(from: NSPoint(x: anchor.frame.minX, y: anchor.frame.maxY)))
         } else {
@@ -235,33 +237,41 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     /// 网页打开的视图（window.open、target=_blank、右键「在新标签页 / 新窗口中打开」）由 WebKit 自己载入：
     /// 不显示起始页，也不把焦点交给地址栏（否则地址栏停在空白编辑状态，后台标签切过去时还会被抢焦点）。
     private func show(_ controller: BrowserWindowController, url: URL?, popup: Bool, background: Bool) {
+        // 级联定位或并入标签组后才知道所属屏幕；首次载入前同步应用，后续由窗口事件驱动。
+        if let deviceSimulation { controller.startDeviceSimulation(deviceSimulation) }
+        logCapabilities(for: controller.report)
         guard popup else { return controller.load(url) }
         controller.updateState()
         if !background { controller.window.makeFirstResponder(controller.webView) }
     }
 
+    func logCapabilities(for report: PrivacyCapabilityReport) {
+        for line in capabilityLogLines(for: report) { print("[capability] \(line)") }
+    }
+
     private func makeController(configuration popupConfiguration: WKWebViewConfiguration?, contentSize: NSSize) -> BrowserWindowController {
+        let popupReport = popupConfiguration.map { alignPopupConfiguration($0) }
         let webView = makeWebView(configuration: popupConfiguration)
         let controller = BrowserWindowController(session: self, webView: webView, contentSize: contentSize, isPopup: popupConfiguration != nil)
-        if let deviceSimulation {
-            let state = deviceSimulation.apply(to: webView)
-            if deviceSimulationState == nil {
-                deviceSimulationState = state
-                refreshDeviceModelState()
-            }
-        }
-        if !reportPrinted {
-            reportPrinted = true
-            for line in report.lines() { print("[capability] \(line)") }
+        if let popupReport {
+            for (feature, state) in popupReport.states { controller.report.set(state, for: feature) }
         }
         controllers.append(controller)
         if !downloads.items.isEmpty { controller.downloadsChanged() }
         return controller
     }
 
+    func capabilityLogLines(for report: PrivacyCapabilityReport) -> [String] {
+        // 已关闭的标签也可能打过最后一条日志，不能拿存活窗口的状态去重。
+        let state = report[.deviceModel]
+        defer { lastLoggedDeviceState = state }
+        guard let previous = lastLoggedDeviceState else { return report.lines() }
+        guard previous != state else { return [] }
+        return ["\(PrivacyFeature.deviceModel.rawValue): \(state.summary)"]
+    }
+
     private func makeWebView(configuration popupConfiguration: WKWebViewConfiguration?) -> BrowserWebView {
         // 网页打开的视图必须原样用 WebKit 交来的配置（window.opener 在里面），只在它上面补齐页面级设置。
-        if let popupConfiguration { alignPopupConfiguration(popupConfiguration) }
         let webView = BrowserWebView(frame: NSRect(origin: .zero, size: Self.defaultContentSize), configuration: popupConfiguration ?? configuration)
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsMagnification = true
@@ -276,28 +286,18 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     }
 
     /// 本会话里生效的项，在弹窗上没生效就记一行日志（逐项明细不打，每个弹窗都会走一遍）。
-    private func alignPopupConfiguration(_ popupConfiguration: WKWebViewConfiguration) {
+    private func alignPopupConfiguration(_ popupConfiguration: WKWebViewConfiguration) -> PrivacyCapabilityReport {
         let popup = preparePopup(popupConfiguration)
         lastPopupReport = popup
         for feature in [PrivacyFeature.advancedPrivacyProtections, .webRTCDisabled, .safariAPIs, .webGPU]
         where report[feature].name == "active" && popup[feature].name != "active" {
             FileHandle.standardError.write(Data("[spi] popup：\(feature.rawValue) \(popup[feature].summary)\n".utf8))
         }
+        return popup
     }
 
-    /// 新窗口内容区大小：选了机型就按机型视口（屏幕放不下等比缩小），否则沿用当前窗口或默认大小。
+    /// 跟随系统时沿用当前窗口或默认大小。
     private func newWindowContentSize() -> NSSize {
-        if let device {
-            let host = DeviceSimulation.hostVisibleFrame.size
-            let screen = host.width > 0 && host.height > 0 ? host : device.viewportSize
-            // 统一工具栏 52pt：和 Safari 实测一致（outerHeight − innerHeight = 52，单标签）。
-            let available = CGSize(width: screen.width, height: screen.height - BrowserWindowController.chromeHeight)
-            let viewport = device.viewport(fitting: available)
-            let scaled = viewport == device.viewportSize ? "" : "（屏幕放不下，按比例缩小）"
-            print("[device] \(device.name)：视口 \(Int(viewport.width))×\(Int(viewport.height))\(scaled)")
-            recordViewportFit(ViewportFit(target: device.viewportSize, actual: viewport))
-            return viewport
-        }
         if let key = NSApp.keyWindow, let controller = controllers.first(where: { $0.window === key }) {
             return controller.window.contentLayoutRect.size
         }
@@ -307,23 +307,26 @@ final class BrowserSession: NSObject, NSApplicationDelegate, BrowserActions {
     // MARK: - 机型视口
 
     struct ViewportFit: Equatable {
-        var target: CGSize
-        var actual: CGSize
+        /// target 已经扣过目标工作区的窗口装饰，只有宿主进一步限制才算降级。
+        let target: CGSize
+        let actual: CGSize
         var isScaled: Bool { actual != target }
-    }
 
-    /// 记下新窗口实际用的视口，并立刻更新能力报告：缩小过就把 deviceModel 标成 degraded，
-    /// 报告已经打印过时再补打一行，日志不会停在旧结论上。
-    func recordViewportFit(_ fit: ViewportFit) {
-        viewportFit = fit
-        refreshDeviceModelState()
-    }
-
-    private func refreshDeviceModelState() {
-        guard device != nil, let state = Self.deviceModelState(simulation: deviceSimulationState, fit: viewportFit),
-              report[.deviceModel] != state else { return }
-        report.set(state, for: .deviceModel)
-        if reportPrinted { print("[capability] \(PrivacyFeature.deviceModel.rawValue): \(state.summary)") }
+        @MainActor
+        static func estimated(for model: MacDeviceModel, host: CGSize? = nil, chrome: CGSize? = nil) -> Self {
+            let host = host ?? DeviceSimulation.hostVisibleFrame.size
+            let chrome = chrome ?? CGSize(width: 0, height: BrowserWindowController.chromeHeight)
+            func viewport(in workspace: CGSize) -> CGSize {
+                model.viewport(fitting: CGSize(width: workspace.width - chrome.width, height: workspace.height - chrome.height))
+            }
+            let target = viewport(in: model.availableSize)
+            // 已经放得下时不再按舍入后的尺寸二次缩放（恰好放下也不丢一个点）。
+            guard host.width > chrome.width, host.height > chrome.height,
+                  host.width < target.width + chrome.width || host.height < target.height + chrome.height else {
+                return Self(target: target, actual: target)
+            }
+            return Self(target: target, actual: viewport(in: host))
+        }
     }
 
     /// 机型模拟本身的结论 + 视口缩放：没缩放时原样返回；缩放过时 active 降为 degraded，并写明目标与实际视口。

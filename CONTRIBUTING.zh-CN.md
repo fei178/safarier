@@ -117,6 +117,40 @@ swift run Safarier probe <PROFILE_ID> [--url https://example.com] [--spi afp,tz,
 
 改动涉及环境模拟、隐私或代理行为的 PR，请附上相关的探针输出。
 
+### 机型检查与真机参照
+
+`swift run Safarier device check [MODEL]` 只测内置诊断页，不打开已有环境。`native.evidence` 记录原生安装与回读，`window` 是未显示的普通窗口布局，`offscreen` 是测量页所在的无边框窗口。`checks` 对照页面读数，`privacy` 分列开关、接口可读性和保护效果。`levels` 按项目给出最高证据等级；`matchingSample` 只说明参照条件匹配，不是整机认证。隐私收敛、未读回、缺少样本均不会自动升级。
+
+检查显示仿真时，先省略 `MODEL` 测宿主，再指定机型。`observed.dpr` 是页面报告的像素比，`cssDpr` 是实际命中的 CSS 分辨率规则，`srcsetDpr` 是 WebKit 从内嵌透明图片中选出的倍率。三项分别与目标比较，缺失的读数不从另一项推算。
+
+`p3` 和 `hdr` 是网页媒体查询结果。`pictureP3` 和 `pictureHDR` 则读取 `<picture>` 实际选中的图片来源，分别检查色域和动态范围。只有明确选中 sRGB 或 SDR 来源才记为 `false`；未选中或未加载成功记为 `null`，对应检查为 `unverified`。这些结果只验证本机 WebKit 的查询与选图行为，不代表宿主屏幕具有相应的物理显示能力，也不代替目标真机 Safari 的测量。
+
+默认没有真机样本。先在目标 Mac 上运行 `swift run Safarier device check MODEL`，核对 `environment.hostDisplay` 与 `target` 的显示器、逻辑尺寸、可用区域、DPR 和色域。`hostDisplay` 取自主屏幕，采样时 Safari 窗口也要在这块屏幕上。外接显示器即使逻辑尺寸相同，实际缩放也可能不同。不要把 `observed`（起源页面读数）复制为 Safari 样本。
+
+在目标 Mac 上启动 Safari，用下面的命令（macOS 自带的 zsh）核对当前用户运行中的 Safari 主程序和实际映射的 WebKit。只读取程序和框架版本，不读取标签页。若没有唯一的进程或框架路径，或命令报错，保留未核验状态，不要用暂存目录的版本补填。
+
+```zsh
+(
+  set -e
+  pid=$(pgrep -u "$(id -u)" -x Safari)
+  [[ $pid == <-> ]] || exit 1
+  safari=$(ps -p "$pid" -o comm=)
+  [[ $safari == */Safari.app/Contents/MacOS/Safari ]] || exit 1
+  kit=$(/usr/sbin/lsof -nP -a -p "$pid" -d txt -Fn | grep -E '^n/.*/WebKit\.framework/Versions/[^/]+/WebKit$' | cut -c2- | sort -u)
+  [[ -n $kit && $kit != *$'\n'* ]] || exit 1
+  version=$(plutil -extract CFBundleShortVersionString raw -o - "${safari%/MacOS/Safari}/Info.plist")
+  build=$(plutil -extract CFBundleVersion raw -o - "${kit%/WebKit}/Resources/Info.plist")
+  printf 'safariVersion: %s\nwebKitBuild: %s\n' "$version" "$build"
+)
+```
+
+对照 `environment.loadedWebKit` 以及系统版本和构建。如果不一致，样本不能认证当前构建。条件匹配时，在 Safari 中手动打开 [本地测量页](scripts/safari-display.html)，保持页面缩放 100%。当前 `device check` 使用临时环境，参照应使用无痕窗口，核对高级隐私保护与工具栏状态，将视口调整至 `window.viewport` 后重新点击测量。不要改写测量值来凑齐条件。将 JSON 数组复制到本地文件，逐条人工核对：
+
+- `model` 用 `device list` 的 ID；`display` 为 `builtIn` 或对应的外接显示器名称。按实际缩放填写 `logicalSize` 和 `workspace`（系统屏幕与可用区域的 `[宽, 高]`，单位为点），不要从可能受保护的页面值或预设反推。
+- `macOS` 用三段版本号，`macOSBuild` 用系统构建号。填写 Safari 实际版本 `safariVersion`，核实运行中 Safari 加载的 WebKit 框架构建后填写 `webKitBuild` 和 `webKitEvidence: "safariProcess"`。不能用 UA、安装版本或暂存框架推算。没有证据就不收录。
+- `mode` 为普通 `persistent` 或无痕 `ephemeral`，`advancedPrivacy`、`fullScreen`、`toolbarVisible` 按实际状态填写布尔值。EDR 仅在原生实测后补录，否则保留 `null`。不记录设备序列号、账号、网页历史或图形音频样本。
+- 保留页面测量值，仅在核对完成后把 `reviewed` 改为 `true`。用 `SAFARIER_DEVICE_CALIBRATION=/本地路径/样本.json swift run Safarier device check MODEL` 只读比对。系统、加载引擎、显示或窗口隐私条件不符时查看 `targetSafari.reason`，同条件下单项实测的差异见 `safariChecks`。
+
 ### 打包应用
 
 日常打包直接覆盖 `dist/起源浏览器.app`，不创建按构建号命名的子目录，也不清空 `dist` 中的其他文件。

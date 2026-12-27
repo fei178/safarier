@@ -252,6 +252,23 @@ public struct SPIPrivacyAdapter: PrivacyProtectionAdapter {
         navigationPreferencesState(preferences)
     }
 
+    /// 只读本次导航。总开关和保护位矛盾、仅部分开启或读取失败时，不能据此判断页面隐私条件。
+    public static func navigationPrivacyEnabled(_ preferences: WKWebpagePreferences) -> Bool? {
+        navigationPrivacyEnabled(preferences, symbols: .webKit)
+    }
+
+    static func navigationPrivacyEnabled(_ preferences: NSObject, symbols: Symbols) -> Bool? {
+        guard case .success(let policy) = SPIRuntimeBridge.getUInt(symbols.networkPolicyGetter, on: preferences) else { return nil }
+        let bits = policy & fingerprintingPolicyMask
+        guard bits == 0 || bits == fingerprintingPolicyMask else { return nil }
+        let enabled = bits == fingerprintingPolicyMask
+        switch SPIRuntimeBridge.getBool(symbols.networkPolicyEnabledGetter, on: preferences) {
+        case .success(let flag): return flag == enabled ? enabled : nil
+        case .failure(.missingSelector): return enabled
+        case .failure: return nil
+        }
+    }
+
     @discardableResult
     func navigationPreferencesState(_ preferences: NSObject) -> CapabilityState {
         guard features.contains(.fingerprintingProtections) else { return .notRequested }

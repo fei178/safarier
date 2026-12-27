@@ -28,10 +28,13 @@ enum PrivacyReportPopover {
         report: PrivacyCapabilityReport,
         outboundDescription: String
     ) -> [ProtectionItem] {
-        let afpActive: Bool = {
-            if case .active = report[.advancedPrivacyProtections] { return true }
-            return profile.spi.contains(.fingerprintingProtections)
-        }()
+        let afp = report[.advancedPrivacyProtections]
+        let afpDetail: String
+        switch afp {
+        case .active: afpDetail = L10n.text("高级隐私保护已回读，未验证各项页面行为")
+        case .notRequested: afpDetail = L10n.text("未请求高级隐私保护")
+        case .degraded, .unavailable, .unverified: afpDetail = L10n.text("未确认高级隐私保护，详见诊断摘要")
+        }
         let sandboxDetail = profile.mode == .ephemeral
             ? L10n.text("临时无痕 · 关闭窗口即销毁全部网站数据")
             : L10n.text("持久隔离 · 当前环境独立 Cookie 与存储沙盒")
@@ -39,17 +42,33 @@ enum PrivacyReportPopover {
         let proxyDetail = outboundText == L10n.text("直连")
             ? L10n.text("%@ · Fail-Closed 零泄漏保护待命", outboundText)
             : L10n.text("%@ · Fail-Closed 零泄漏保护已启用", outboundText)
-        let localeSummary: String = {
-            let lang = profile.languages.isEmpty ? L10n.text("跟随系统语言") : profile.languages.joined(separator: ", ")
-            let tz = profile.timeZoneIdentifier ?? L10n.text("跟随系统时区")
-            return L10n.text("系统字体白名单隔离 · %@ · %@", lang, tz)
-        }()
+        func localePart(_ feature: PrivacyFeature, label: String, active: String) -> (String, Bool) {
+            let status: String
+            switch report.states[feature] {
+            case .active: return (active, true)
+            case .notRequested: status = L10n.text("未请求")
+            case .unverified: status = L10n.text("未验证")
+            case .degraded: status = L10n.text("已降级")
+            case .unavailable: status = L10n.text("不可用")
+            case nil: status = L10n.text("未评估")
+            }
+            return (L10n.text("%@：%@", label, status), false)
+        }
+
+        let localeParts: [(text: String, isActive: Bool)] = [
+            localePart(.fontAllowlist, label: L10n.text("字体白名单"), active: L10n.text("系统字体白名单隔离")),
+            profile.languages.isEmpty
+                ? (L10n.text("跟随系统语言"), false)
+                : localePart(.languages, label: L10n.text("语言"), active: profile.languages.joined(separator: ", ")),
+            profile.timeZoneIdentifier.map { localePart(.timeZone, label: L10n.text("时区"), active: $0) }
+                ?? (L10n.text("跟随系统时区"), false),
+        ]
 
         return [
             ProtectionItem(
                 title: L10n.text("起源浏览器原生防指纹保护"),
-                detail: afpActive ? L10n.text("Canvas / WebGL / Audio 动态噪声已启用") : L10n.text("Canvas / WebGL / Audio 动态噪声（标准模式）"),
-                isActive: true
+                detail: afpDetail,
+                isActive: afp.name == "active"
             ),
             ProtectionItem(
                 title: L10n.text("独立网站数据沙盒"),
@@ -63,8 +82,8 @@ enum PrivacyReportPopover {
             ),
             ProtectionItem(
                 title: L10n.text("系统字体白名单隔离 & 区域时区引擎同步"),
-                detail: localeSummary,
-                isActive: true
+                detail: localeParts.map(\.text).joined(separator: " · "),
+                isActive: localeParts.allSatisfy(\.isActive)
             ),
         ]
     }
@@ -109,7 +128,7 @@ enum PrivacyReportPopover {
         headerRow.spacing = 10
         root.addArrangedSubview(headerRow)
 
-        // 中部卡片：显示当前环境（profile.name）已生效的原生保护项列表
+        // 中部卡片：显示当前环境（profile.name）的原生保护状态
         let card = NSView()
         card.wantsLayer = true
         card.layer?.cornerRadius = 8
@@ -166,9 +185,10 @@ enum PrivacyReportPopover {
 
     private static func makeProtectionRow(_ item: ProtectionItem) -> NSView {
         let checkIcon = NSImageView()
-        checkIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: L10n.text("已生效"))
+        checkIcon.image = NSImage(systemSymbolName: item.isActive ? "checkmark.circle.fill" : "info.circle",
+                                  accessibilityDescription: item.isActive ? L10n.text("已生效") : item.detail)
         checkIcon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-        checkIcon.contentTintColor = .systemGreen
+        checkIcon.contentTintColor = item.isActive ? .systemGreen : .secondaryLabelColor
         checkIcon.setContentHuggingPriority(.required, for: .horizontal)
 
         let titleField = NSTextField(labelWithString: item.title)

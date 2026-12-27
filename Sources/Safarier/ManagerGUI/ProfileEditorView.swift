@@ -253,19 +253,16 @@ struct ProfileEditorView: View {
                 }
             }
             .id(ProfileEditorField.device)
-            ProfileFormHelp(text: L10n.text("新建环境默认随机选取并保存机型；批量创建和导入时每条新环境独立随机。也可手动选择机型或跟随系统。"))
             fieldError(.device)
             if let preset = editor.values.deviceModel.flatMap(MacDeviceModel.preset) {
-                LabeledContent("芯片规格", value: DisplayText.hardware(preset))
-                LabeledContent("屏幕", value: DisplayText.screen(preset))
-                LabeledContent("网页看到的", value: DisplayText.webVisible(preset))
-                LabeledContent("推荐视口", value: DisplayText.viewport(preset))
+                let initial = BrowserSession.ViewportFit.estimated(for: preset).actual
+                LabeledContent("芯片参考规格", value: DisplayText.hardware(preset))
+                LabeledContent("显示器", value: DisplayText.display(preset))
+                LabeledContent("目标屏幕", value: DisplayText.screen(preset))
+                LabeledContent("推荐视口", value: DisplayText.viewport(preset.viewportSize))
+                LabeledContent("预计初始视口", value: DisplayText.viewport(initial))
             }
-        } header: {
-            Text("机型模拟")
-        } footer: {
-            ProfileFormHelp(text: DisplayText.deviceModelNote)
-        }
+        } header: { Text("机型模拟") } footer: { EmptyView() }
         .editorSection(.device)
 
         ProfileFormSection {

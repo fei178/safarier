@@ -1,9 +1,8 @@
 import Foundation
 import CoreGraphics
 
-/// 模拟的 Mac 机型：目标显示器的几何（逻辑分辨率、菜单栏占掉的高度）和浏览窗口的初始视口分开描述。
-/// 笔记本的显示器就是内建屏，视口默认等于屏幕；台式机按常见搭配的显示器算，初始窗口比屏幕小。
-/// 网页能读到的硬件信息（CPU 核数、WebGL 渲染器）由 WebKit 自己给出，这里不改写。
+/// Mac 机型预设。芯片和核心数是所选配置的参考规格，不会改写 WebKit 报告的硬件信息。
+/// 显示器参数和推荐视口是模拟目标，不是对宿主硬件或网页读数的测量。
 public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
     /// 存进 `Profile.deviceModel` 的标识。
     public let id: String
@@ -11,21 +10,22 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
     public let chip: String
     public let cpuCores: Int
     public let gpuCores: Int
-    /// 浏览窗口的初始视口（点）。
+    /// 推荐的内容视口（点），尚未按目标工作区、宿主屏幕和窗口装饰缩小。
     public let viewportWidth: Int
     public let viewportHeight: Int
-    /// 目标显示器的逻辑分辨率（点，默认缩放下的「看起来像」分辨率）：关闭高级隐私保护时网页的 `screen.width/height`。
+    /// 台式主机预设假定搭配的外接显示器。内建屏和未指定显示器的旧数据为 nil。
+    public let externalDisplay: String?
+    /// 目标显示器的逻辑分辨率（点，「看起来像」的尺寸），不是面板物理像素。
     public let screenWidth: Int
     public let screenHeight: Int
-    /// 菜单栏高度（点）：刘海屏 MacBook 是 37，其它是 25。`screen.availHeight` 扣掉它（按程序坞隐藏或放在侧边算）。
+    /// 工作区假设程序坞隐藏，只扣菜单栏（点）：刘海屏 37，其它 25。
     public let menuBarHeight: Int
-    /// 屏幕像素与点的比例：Retina 为 2。
+    /// 目标像素比，不用于推算面板的原生分辨率。
     public let scale: Int
-    /// 内建屏能显示 P3 色域（网页 `color-gamut: p3`）。
+    /// 目标显示器的色域和动态范围。
     public let displayP3: Bool
-    /// 内建屏是 HDR（XDR）屏（网页 `dynamic-range: high`）。
     public let displayHDR: Bool
-    /// XDR 屏的 EDR 余量：最大可能值和当前值（当前值随亮度变化，取常见亮度下的值）。只在 `displayHDR` 时用。
+    /// EDR 余量预设：最大值和假定亮度下的当前值；SDR 两者都为 1。
     public let maxEDRHeadroom: Double
     public let currentEDRHeadroom: Double
     /// 界面分组（MacBook Pro 16"、MacBook Air、iMac、台式主机……），只用于展示。
@@ -36,7 +36,7 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
         viewportWidth: Int, viewportHeight: Int, scale: Int,
         displayP3: Bool = false, displayHDR: Bool = false, maxEDRHeadroom: Double = 1, currentEDRHeadroom: Double = 1,
         category: String = "",
-        screenWidth: Int? = nil, screenHeight: Int? = nil, menuBarHeight: Int = 25
+        screenWidth: Int? = nil, screenHeight: Int? = nil, menuBarHeight: Int = 25, externalDisplay: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -45,6 +45,7 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
         self.gpuCores = gpuCores
         self.viewportWidth = viewportWidth
         self.viewportHeight = viewportHeight
+        self.externalDisplay = externalDisplay
         self.screenWidth = screenWidth ?? viewportWidth
         self.screenHeight = screenHeight ?? viewportHeight
         self.menuBarHeight = menuBarHeight
@@ -60,7 +61,7 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, chip, cpuCores, gpuCores, viewportWidth, viewportHeight, scale
         case displayP3, displayHDR, maxEDRHeadroom, currentEDRHeadroom, category
-        case screenWidth, screenHeight, menuBarHeight
+        case screenWidth, screenHeight, menuBarHeight, externalDisplay
     }
 
     public init(from decoder: Decoder) throws {
@@ -77,16 +78,16 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
             category: try c.decodeIfPresent(String.self, forKey: .category) ?? "",
             screenWidth: try c.decodeIfPresent(Int.self, forKey: .screenWidth),
             screenHeight: try c.decodeIfPresent(Int.self, forKey: .screenHeight),
-            menuBarHeight: try c.decodeIfPresent(Int.self, forKey: .menuBarHeight) ?? 25
+            menuBarHeight: try c.decodeIfPresent(Int.self, forKey: .menuBarHeight) ?? 25,
+            externalDisplay: try c.decodeIfPresent(String.self, forKey: .externalDisplay)
         )
     }
 
     // MARK: - 机型库
     //
-    // 屏幕取各显示器默认缩放下的「看起来像」分辨率（点），scale 是像素比。MacBook Pro 是 XDR（P3 + HDR）；
-    // MacBook Air、iMac 是 P3 + SDR。笔记本的初始视口等于内建屏；刘海屏（MacBook Pro 14"/16"、M2 起的 MacBook Air）菜单栏 37。
-    // 台式主机按常见搭配的显示器算，初始窗口比屏幕小：Studio Display 5K（2560×1440，P3，SDR）、
-    // 4K 显示器（1920×1080 @2x；Retina 款 P3，SDR 款 sRGB）、Pro Display XDR 6K（3008×1692，P3 + HDR）、iMac 24" 4.5K（2240×1260）。
+    // 内建屏：MacBook Pro 为 XDR（P3 + HDR），MacBook Air、iMac 为 P3 + SDR。
+    // 台式主机的色域、HDR 和几何取决于所搭配的显示器，不是主机规格。
+    // 笔记本用整个逻辑屏幕作为推荐视口，iMac 和台式主机则预留桌面空间。
 
     static let mbp16 = "MacBook Pro 16\"", mbp14 = "MacBook Pro 14\"", air = "MacBook Air", imac = "iMac 24\"", desktop = "台式主机"
 
@@ -106,7 +107,7 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
                        viewportWidth: width, viewportHeight: height, scale: 2, displayP3: true, category: air,
                        menuBarHeight: notch ? 37 : 25)
     }
-    /// iMac 24" 4.5K Retina：屏幕 2240×1260，初始窗口 1600×900。
+    /// iMac 24" 4.5K Retina：屏幕 2240×1260，推荐视口 1600×900。
     private static func iMac(_ id: String, _ chip: String, _ cpu: Int, _ gpu: Int) -> MacDeviceModel {
         MacDeviceModel(id: id, name: "iMac 24\" (\(chip))", chip: "Apple \(chip)", cpuCores: cpu, gpuCores: gpu,
                        viewportWidth: 1600, viewportHeight: 900, scale: 2, displayP3: true, category: imac,
@@ -115,11 +116,11 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
 
     public static let macBookPro16M3Max = pro16("macbook-pro-16-m3-max", "M3 Max", 16, 40)
     public static let macBookPro14M3Pro = pro14("macbook-pro-14-m3-pro", "M3 Pro", 12, 18)
-    /// Mac Studio 搭配 Studio Display（5K Retina：屏幕 2560×1440，P3，SDR），初始窗口 1600×960。
+    /// Mac Studio 搭配 Studio Display（5K Retina：屏幕 2560×1440，P3，SDR），推荐视口 1600×960。
     private static func studio(_ id: String, _ chip: String, _ cpu: Int, _ gpu: Int) -> MacDeviceModel {
         MacDeviceModel(id: id, name: "Mac Studio (\(chip) · Studio Display)", chip: "Apple \(chip)", cpuCores: cpu, gpuCores: gpu,
                        viewportWidth: 1600, viewportHeight: 960, scale: 2, displayP3: true, category: desktop,
-                       screenWidth: 2560, screenHeight: 1440)
+                       screenWidth: 2560, screenHeight: 1440, externalDisplay: "Studio Display 5K")
     }
 
     public static let macStudioM2Ultra = studio("mac-studio-m2-ultra", "M2 Ultra", 24, 76)
@@ -159,17 +160,17 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
         studio("mac-studio-m2-max", "M2 Max", 12, 30),
         MacDeviceModel(id: "mac-mini-m4-pro", name: "Mac mini (M4 Pro · 4K Retina)", chip: "Apple M4 Pro",
                        cpuCores: 12, gpuCores: 16, viewportWidth: 1440, viewportHeight: 820, scale: 2, displayP3: true, category: desktop,
-                       screenWidth: 1920, screenHeight: 1080),
+                       screenWidth: 1920, screenHeight: 1080, externalDisplay: "4K Retina"),
         MacDeviceModel(id: "mac-mini-m4", name: "Mac mini (M4 · 4K Retina)", chip: "Apple M4",
                        cpuCores: 10, gpuCores: 10, viewportWidth: 1440, viewportHeight: 820, scale: 2, displayP3: true, category: desktop,
-                       screenWidth: 1920, screenHeight: 1080),
+                       screenWidth: 1920, screenHeight: 1080, externalDisplay: "4K Retina"),
         MacDeviceModel(id: "mac-mini-m2", name: "Mac mini (M2 · 4K SDR)", chip: "Apple M2",
                        cpuCores: 8, gpuCores: 10, viewportWidth: 1440, viewportHeight: 810, scale: 2, category: desktop,
-                       screenWidth: 1920, screenHeight: 1080),
+                       screenWidth: 1920, screenHeight: 1080, externalDisplay: "4K SDR"),
         MacDeviceModel(id: "mac-pro-m2-ultra", name: "Mac Pro (M2 Ultra · Pro Display XDR)", chip: "Apple M2 Ultra",
                        cpuCores: 24, gpuCores: 76, viewportWidth: 1680, viewportHeight: 1000, scale: 2, displayP3: true, displayHDR: true,
                        maxEDRHeadroom: 16, currentEDRHeadroom: 2, category: desktop,
-                       screenWidth: 3008, screenHeight: 1692),
+                       screenWidth: 3008, screenHeight: 1692, externalDisplay: "Pro Display XDR 6K"),
     ]
 
     /// 界面分组的顺序。
@@ -184,29 +185,84 @@ public struct MacDeviceModel: Codable, Equatable, Identifiable, Sendable {
         presets.randomElement()!
     }
 
-    /// 网页读到的 navigator.hardwareConcurrency：WebKit 只会给 4 或 8（核数少于 8 报 4，否则 8），
-    /// 见 WebKit Source/WebCore/page/NavigatorBase.cpp。所以这几款机型在真 Safari 里都是 8。
+    /// 按已知 WebKit 规则和宿主核数估算 navigator.hardwareConcurrency，不是网页实测。
     public static func webVisibleCPUCores(hostCores: Int = ProcessInfo.processInfo.processorCount) -> Int {
         hostCores < 8 ? 4 : 8
     }
 
-    /// WebGL 的 UNMASKED_RENDERER_WEBGL：WebKit 写死为 "Apple GPU"（WebGLRenderingContextBase.cpp），所有 Mac 都一样。
+    /// WebKit 常见的 WebGL 渲染器名称，不代表所选机型的 GPU 已被模拟。
     public static let webVisibleGPU = "Apple GPU"
 
+    package var displayName: String { externalDisplay ?? "builtIn" }
     public var viewportSize: CGSize { CGSize(width: viewportWidth, height: viewportHeight) }
     public var screenSize: CGSize { CGSize(width: screenWidth, height: screenHeight) }
-    /// 网页的 `screen.availWidth`：程序坞隐藏或放在侧边时等于屏幕宽度。
     public var availWidth: Int { screenWidth }
-    /// 网页的 `screen.availHeight`：屏幕高度减去菜单栏。
     public var availHeight: Int { max(0, screenHeight - menuBarHeight) }
+    /// 目标工作区（点），已扣菜单栏，未扣窗口装饰。
+    public var availableSize: CGSize { CGSize(width: availWidth, height: availHeight) }
+    /// 推荐视口按目标像素比换算的像素尺寸。
     public var pixelWidth: Int { viewportWidth * scale }
     public var pixelHeight: Int { viewportHeight * scale }
+
+    /// 机型库的联合约束。只检查内置预设，不改变旧档案的解码规则。
+    var hasConsistentDisplay: Bool {
+        guard viewportWidth > 0, viewportHeight > 0, viewportWidth <= screenWidth, viewportHeight <= screenHeight,
+              menuBarHeight >= 0, availHeight > 0, scale > 0,
+              (category == Self.desktop) == (externalDisplay?.isEmpty == false) else { return false }
+        if displayHDR {
+            return displayP3 && maxEDRHeadroom.isFinite && maxEDRHeadroom > 1
+                && currentEDRHeadroom >= 1 && currentEDRHeadroom <= maxEDRHeadroom
+        }
+        return maxEDRHeadroom == 1 && currentEDRHeadroom == 1
+    }
 
     /// 在 `available`（屏幕可用区域减去窗口自己的工具栏）里放得下的最大视口：
     /// 放得下就用推荐尺寸，放不下就按原纵横比等比缩小。
     public func viewport(fitting available: CGSize) -> CGSize {
-        let ratio = min(1, available.width / viewportSize.width, available.height / viewportSize.height)
-        guard ratio > 0 else { return viewportSize }
-        return CGSize(width: (viewportSize.width * ratio).rounded(.down), height: (viewportSize.height * ratio).rounded(.down))
+        let size = viewportSize
+        guard available.width > 0, available.height > 0,
+              available.width < size.width || available.height < size.height else { return size }
+        // 限制轴直接取可用尺寸，避免除后再乘的舍入误差让整点少一格。
+        if available.width * size.height <= available.height * size.width {
+            return CGSize(width: available.width.rounded(.down), height: (available.width * size.height / size.width).rounded(.down))
+        }
+        return CGSize(width: (available.height * size.width / size.height).rounded(.down), height: available.height.rounded(.down))
+    }
+}
+
+/// 独立于档案和机型规格。显示缩放与工作区从系统设置核对，不能用可能已被隐私保护收敛的网页读数代替。
+package struct SafariDisplaySample: Decodable, Sendable {
+    package let source: String
+    package let reviewed: Bool
+    package let model: String
+    package let display: String
+    package let logicalSize: [Int]
+    package let workspace: [Int]
+    package let macOS: String
+    package let macOSBuild: String
+    package let safariVersion: String
+    package let webKitBuild: String
+    package let webKitEvidence: String
+    package let mode: ProfileMode?
+    package let advancedPrivacy: Bool?
+    package let fullScreen: Bool?
+    package let toolbarVisible: Bool?
+    package let viewport: [Int]
+
+    package let screen: [Int]?
+    package let available: [Int]?
+    package let outer: [Int]?
+    package let dpr: Double?
+    package let colorDepth: Int?
+    package let pixelDepth: Int?
+    package let p3: Bool?
+    package let hdr: Bool?
+    // EDR 不是 CSS dynamic-range 的读数，需要另附原生实测。
+    package let maxEDR: Double?
+    package let currentEDR: Double?
+
+    package var isReviewedReference: Bool {
+        reviewed && source == "targetSafari" && webKitEvidence == "safariProcess"
+            && !safariVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

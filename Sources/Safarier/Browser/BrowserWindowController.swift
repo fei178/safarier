@@ -11,7 +11,7 @@ import SafarierWebKit
 @MainActor
 final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelegate, NSToolbarItemValidation,
     NSMenuItemValidation, NSSharingServicePickerToolbarItemDelegate, WKNavigationDelegate, WKUIDelegate, BrowserActions {
-    /// 统一工具栏（标题栏 + 工具栏）的高度。真 Safari 单标签窗口实测 outerHeight − innerHeight = 52。
+    /// 单标签窗口布局前的估计值，实际装饰由初次布局决定。
     static let chromeHeight: CGFloat = 52
     /// Safari 的缩放档位。
     private static let zoomLevels: [CGFloat] = [0.5, 0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.5, 3]
@@ -21,6 +21,11 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     let webView: BrowserWebView
     /// 网页打开的视图（window.open、target=_blank、右键新标签 / 新窗口）：由 WebKit 载入，不显示起始页、不抢地址栏焦点。
     let isPopup: Bool
+    var report: PrivacyCapabilityReport
+    private(set) var viewportFit: BrowserSession.ViewportFit?
+    private(set) var pixelRatio: DeviceSimulation.Verification?
+    private var deviceSimulation: DeviceSimulation?
+    private var pixelRatioUpdatePending = false
     private let addressBar: AddressBar
     private let findBar = FindBar()
     private let startPage: StartPageView
@@ -94,6 +99,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         self.session = session
         self.webView = webView
         self.isPopup = isPopup
+        self.report = session.report
         // 同一环境的标签共享本次启动的扩展列表和重试状态。
         extensions = session.openControllers.first?.extensions ?? BrowserExtensions(
             runtime: session.extensionRuntime, runtimeDetail: session.report[.webExtensions].detail, workspace: session.workspace
@@ -191,6 +197,47 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         ])
         window.contentView = container
         window.setContentSize(contentSize)
+    }
+
+    /// 只在独立窗口首次布局后校正一次。此后标签栏、全屏和手动调整都以用户的窗口为准。
+    func fitInitialViewport(to model: MacDeviceModel, host: CGSize? = nil) {
+        window.layoutIfNeeded()
+        let viewport = webView.bounds.size
+        let chrome = CGSize(width: window.frame.width - viewport.width, height: window.frame.height - viewport.height)
+        let size: CGSize
+        if isPopup {
+            // window.open 的宽高是独立请求，不按机型推荐视口等比缩放，也不记作普通窗口降级。
+            let host = host ?? DeviceSimulation.hostVisibleFrame.size
+            let available = model.availableSize
+            size = CGSize(width: min(viewport.width, min(host.width, available.width) - chrome.width),
+                          height: min(viewport.height, min(host.height, available.height) - chrome.height))
+        } else {
+            let fit = BrowserSession.ViewportFit.estimated(for: model, host: host, chrome: chrome)
+            viewportFit = fit
+            size = fit.actual
+        }
+        if size != viewport {
+            window.setContentSize(size)
+            window.layoutIfNeeded()
+        }
+    }
+
+    func startDeviceSimulation(_ simulation: DeviceSimulation) {
+        deviceSimulation = simulation
+        updatePixelRatio(simulation)
+        NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    }
+
+    private func updatePixelRatio(_ simulation: DeviceSimulation) {
+        let result = simulation.applyWithEvidence(to: webView)
+        pixelRatio = result
+        recordDeviceState(result.state, fit: viewportFit)
+    }
+
+    func recordDeviceState(_ state: CapabilityState, fit: BrowserSession.ViewportFit?) {
+        viewportFit = fit
+        report.set(BrowserSession.deviceModelState(simulation: state, fit: fit) ?? state, for: .deviceModel)
     }
 
     private func observe() {
@@ -1106,7 +1153,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         popover.contentViewController = PrivacyReportPopover.makeViewController(
             profile: session.profile,
             currentURL: displayURL,
-            report: session.report,
+            report: report,
             outboundDescription: session.outboundDescription
         )
         if let view = sender as? NSView {
@@ -1246,6 +1293,22 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
 
     // MARK: - NSWindowDelegate
 
+    func windowDidChangeScreen(_ notification: Notification) { screenParametersChanged(notification) }
+    func windowDidChangeBackingProperties(_ notification: Notification) { screenParametersChanged(notification) }
+
+    // 跨屏和拔屏会连发通知。等 AppKit 更新窗口归属后合并处理一次，不重新布局用户窗口。
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        guard deviceSimulation != nil, !pixelRatioUpdatePending else { return }
+        pixelRatioUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let simulation = self.deviceSimulation else { return }
+            let previous = self.report[.deviceModel]
+            self.updatePixelRatio(simulation)
+            self.pixelRatioUpdatePending = false
+            if previous != self.report[.deviceModel] { self.session.logCapabilities(for: self.report) }
+        }
+    }
+
     func windowDidBecomeKey(_ notification: Notification) {
         if #available(macOS 15.4, *) { session.extensionControllerBecameKey(self) }
         if isShowingProfileInfo {
@@ -1300,6 +1363,8 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        deviceSimulation = nil
+        NotificationCenter.default.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
         loginTask?.cancel()
         loginPopover?.close()
         extensionsPopover?.close()
@@ -1408,7 +1473,25 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     /// 开了高级隐私保护时 WebKit 会让 outer 等于视口，和真 Safari 无痕窗口实测一致。
     @objc(_webView:getWindowFrameWithCompletionHandler:)
     func webViewGetWindowFrame(_ webView: WKWebView, completionHandler: @escaping (CGRect) -> Void) {
-        completionHandler(window.frame)
+        let frame = window.frame
+        guard session.device != nil, !window.styleMask.contains(.fullScreen), let screen = window.screen,
+              let areas = DeviceSimulation.displayWorkAreas(for: screen) else { return completionHandler(frame) }
+        completionHandler(Self.windowFrame(frame, from: areas.host, to: areas.target))
+    }
+
+    /// 只换算外框在工作区剩余空间中的相对位置，不移动或缩放真实窗口。
+    /// AppKit 的原点在左下角；WebKit 会按目标屏幕高度自行转成左上角坐标。
+    static func windowFrame(_ frame: CGRect, from host: CGRect, to target: CGRect) -> CGRect {
+        // 用户移出工作区或调整到大于目标屏幕时，不能当作普通初始布局去约束。
+        guard host.contains(frame), frame.width <= target.width, frame.height <= target.height else { return frame }
+        let dx = host.width - frame.width, dy = host.height - frame.height
+        let left = dx > 0 ? (frame.minX - host.minX) / dx : 0.5
+        let top = dy > 0 ? (host.maxY - frame.maxY) / dy : 0
+        // 外框带半点时，取整后的位移不能超过目标工作区的剩余空间。
+        let roomX = target.width - frame.width, roomY = target.height - frame.height
+        let x = target.minX + min(roomX, (left * roomX).rounded())
+        let y = target.maxY - frame.height - min(roomY, (top * roomY).rounded())
+        return CGRect(origin: CGPoint(x: x, y: y), size: frame.size)
     }
 
     // MARK: - WKNavigationDelegate
@@ -1664,7 +1747,6 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
     /// 当前窗口的环境诊断摘要（JSON）。只含环境模式、内核 / UA 版本、各项能力状态、机型目标视口与实际视口、
     /// 是否网页弹窗和脱敏的导航状态；不含环境名、环境 id、出站描述、网址的 query / fragment、Cookie、账号或令牌。
     func sanitizedDiagnosticsSummary() -> String {
-        let report = session.report
         let capabilities = Dictionary(uniqueKeysWithValues: PrivacyFeature.allCases.map { feature -> (String, Any) in
             let state = report[feature]
             // 代理的说明里有服务器地址，只给状态。
@@ -1674,9 +1756,16 @@ final class BrowserWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
         let device: Any = session.device.map { model -> [String: Any] in
             [
                 "model": model.id,
-                "targetViewport": Self.sizeJSON(model.viewportSize),
-                "newWindowViewport": session.viewportFit.map { Self.sizeJSON($0.actual) } as Any? ?? NSNull(),
-                "scaledToFitScreen": session.viewportFit?.isScaled ?? false,
+                "dpr": [
+                    "target": model.scale,
+                    "state": pixelRatio?.state.name as Any? ?? NSNull(),
+                    "status": pixelRatio?.evidence["dpr"]?.status as Any? ?? NSNull(),
+                    "observed": pixelRatio?.evidence["dpr"]?.observed as Any? ?? NSNull(),
+                ] as [String: Any],
+                "recommendedViewport": Self.sizeJSON(model.viewportSize),
+                "targetViewport": viewportFit.map { Self.sizeJSON($0.target) } as Any? ?? NSNull(),
+                "newWindowViewport": viewportFit.map { Self.sizeJSON($0.actual) } as Any? ?? NSNull(),
+                "scaledToFitScreen": viewportFit?.isScaled ?? false,
             ]
         } ?? NSNull()
         let summary: [String: Any] = [

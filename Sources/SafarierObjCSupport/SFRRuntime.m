@@ -471,14 +471,28 @@ static BOOL SFRCallerSeesSimulatedScreen(const void *returnAddress) {
     return simulated;
 }
 
-NSRect SFRHostVisibleFrame(void) {
-    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
-    if (!screen) return sHostVisibleFrame;
+static NSRect SFRHostWorkArea(NSScreen *screen) {
     // 替换期间直接调原来的实现，不经过调用方判断。
     if (sScreenVisibleFrame.original) {
         return ((NSRect (*)(id, SEL))sScreenVisibleFrame.original)(screen, @selector(visibleFrame));
     }
     return screen.visibleFrame;
+}
+
+NSRect SFRHostVisibleFrame(void) {
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    return screen ? SFRHostWorkArea(screen) : sHostVisibleFrame;
+}
+
+static NSRect SFRTargetWorkArea(void) {
+    return NSMakeRect(0, 0, sScreenWidth, sAvailHeight);
+}
+
+BOOL SFRDisplayWorkAreas(NSScreen *screen, NSRect *host, NSRect *target) {
+    if (!sScreenFrame.original || !sScreenVisibleFrame.original) return NO;
+    *host = SFRHostWorkArea(screen);
+    *target = SFRTargetWorkArea();
+    return YES;
 }
 
 /// 方法存在且返回 / 参数类型对得上才替换（类型编码里的偏移量不比较）。
@@ -523,6 +537,60 @@ void SFRRemoveDisplayOverride(void) {
     sAvailHeight = 0;
 }
 
+static Class SFRDisplayPlayer(void) {
+    // WebKit 通过 soft-link 延迟加载 AVFoundation；安装和回读使用同一个镜像。
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY); });
+    return NSClassFromString(@"AVPlayer");
+}
+
+static NSString *SFRVideoRangeQuery(void) {
+    static const uint8_t rangeQuery[] = { 0x2A, 0x28, 0x3F, 0x3C, 0x3F, 0x28, 0x28, 0x3F, 0x3E, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x1C, 0x35, 0x28, 0x1E, 0x33, 0x29, 0x2A, 0x36, 0x3B, 0x23, 0x29, 0x60 };
+    return SFRDecodeEngineSymbol(rangeQuery, sizeof(rangeQuery));
+}
+
+static NSString *SFRVideoRange(BOOL hdr) {
+    static const uint8_t hdrRange[] = { 0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x12, 0x1E, 0x08, 0x6B, 0x6A };
+    static const uint8_t sdrRange[] = { 0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08 };
+    const uint8_t *bytes = hdr ? hdrRange : sdrRange;
+    size_t count = hdr ? sizeof(hdrRange) : sizeof(sdrRange);
+    NSString * const *symbol = (NSString * const *)SFRLookupEngineSymbol(bytes, count);
+    return symbol ? *symbol : SFRDecodeEngineSymbol(bytes, count);
+}
+
+SFRCallStatus SFRReadDisplay(SFRDisplayReadback *display, NSString **videoRange, NSString **detail) {
+    @try {
+        NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+        NSNumber *displayID = screen.deviceDescription[@"NSScreenNumber"];
+        if (!displayID) {
+            SFRSetDetail(detail, @"NSScreenNumber 不可用");
+            return SFRCallStatusException;
+        }
+        // 不改变原有的调用方分流。主程序读到的宿主机几何不能用来判断模拟几何不符。
+        display->simulatedGeometry = sScreenFrame.method && sScreenVisibleFrame.method
+            && SFRCallerSeesSimulatedScreen((const void *)SFRReadDisplay);
+        display->frame = screen.frame;
+        display->visibleFrame = screen.visibleFrame;
+        display->p3 = [screen canRepresentDisplayGamut:NSDisplayGamutP3];
+        display->maxHeadroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+        display->currentHeadroom = screen.maximumExtendedDynamicRangeColorComponentValue;
+
+        Class player = SFRDisplayPlayer();
+        SEL sel = NULL;
+        SFRCallStatus status = SFRPrepare(player, SFRVideoRangeQuery(), "@", "@", &sel, detail);
+        if (status != SFRCallStatusOK) return status;
+        NSString *value = ((id (*)(id, SEL, id))objc_msgSend)(player, sel, @[displayID]);
+        if (![value isKindOfClass:NSString.class] || !value.length) {
+            SFRSetDetail(detail, @"AVPlayer 视频范围不可用");
+            return SFRCallStatusException;
+        }
+        if ([value isEqualToString:SFRVideoRange(YES)]) *videoRange = @"HDR";
+        else if ([value isEqualToString:SFRVideoRange(NO)]) *videoRange = @"SDR";
+        else *videoRange = value;
+    } @catch (NSException *exception) { return SFRException(exception, detail); }
+    return SFRCallStatusOK;
+}
+
 SFRCallStatus SFRInstallDisplayOverride(BOOL p3, BOOL hdr, double maxHeadroom, double currentHeadroom, double screenWidth, double screenHeight, double availHeight, NSString **detail) {
     SFRRemoveDisplayOverride();
     sHostVisibleFrame = SFRHostVisibleFrame();
@@ -554,24 +622,16 @@ SFRCallStatus SFRInstallDisplayOverride(BOOL p3, BOOL hdr, double maxHeadroom, d
     }, &sMaxEDR, detail);
     if (status != SFRCallStatusOK) { SFRRemoveDisplayOverride(); return status; }
 
-    // WebKit 通过 soft-link 延迟加载 AVFoundation；先加载同一个镜像，替换才对它生效。
-    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
-    Class player = NSClassFromString(@"AVPlayer");
+    Class player = SFRDisplayPlayer();
     if (!player) {
         SFRSetDetail(detail, @"找不到 AVPlayer（AVFoundation 没有加载）");
         SFRRemoveDisplayOverride();
         return SFRCallStatusMissingClass;
     }
-    static const uint8_t hdrRange[] = { 0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x12, 0x1E, 0x08, 0x6B, 0x6A };
-    static const uint8_t sdrRange[] = { 0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08 };
-    static const uint8_t rangeQuery[] = { 0x2A, 0x28, 0x3F, 0x3C, 0x3F, 0x28, 0x28, 0x3F, 0x3E, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x1C, 0x35, 0x28, 0x1E, 0x33, 0x29, 0x2A, 0x36, 0x3B, 0x23, 0x29, 0x60 };
-    NSString * const *hdr10Symbol = (NSString * const *)SFRLookupEngineSymbol(hdrRange, sizeof(hdrRange));
-    NSString *hdr10 = hdr10Symbol ? *hdr10Symbol : SFRDecodeEngineSymbol(hdrRange, sizeof(hdrRange));
-    NSString * const *sdrSymbol = (NSString * const *)SFRLookupEngineSymbol(sdrRange, sizeof(sdrRange));
-    NSString *sdr = sdrSymbol ? *sdrSymbol : SFRDecodeEngineSymbol(sdrRange, sizeof(sdrRange));
-    SEL range = NSSelectorFromString(SFRDecodeEngineSymbol(rangeQuery, sizeof(rangeQuery)));
+    NSString *videoRange = SFRVideoRange(hdr);
+    SEL range = NSSelectorFromString(SFRVideoRangeQuery());
     status = SFRSwizzleMethod(object_getClass(player), range, "@", "@", ^NSString *(id cls, NSArray *displays) {
-        return sOverrideHDR ? hdr10 : sdr;
+        return videoRange;
     }, &sPreferredVideoRange, detail);
     if (status != SFRCallStatusOK) { SFRRemoveDisplayOverride(); return status; }
 
@@ -590,7 +650,7 @@ SFRCallStatus SFRInstallDisplayOverride(BOOL p3, BOOL hdr, double maxHeadroom, d
 
         SEL visibleQuery = @selector(visibleFrame);
         status = SFRSwizzleMethod([NSScreen class], visibleQuery, @encode(NSRect), NULL, ^NSRect(id screen) {
-            if (SFRCallerSeesSimulatedScreen(__builtin_return_address(0))) return NSMakeRect(0, 0, sScreenWidth, sAvailHeight);
+            if (SFRCallerSeesSimulatedScreen(__builtin_return_address(0))) return SFRTargetWorkArea();
             return ((NSRect (*)(id, SEL))sScreenVisibleFrame.original)(screen, visibleQuery);
         }, &sScreenVisibleFrame, detail);
         if (status != SFRCallStatusOK) { SFRRemoveDisplayOverride(); return status; }

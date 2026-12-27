@@ -14,6 +14,34 @@ enum RunnerMain {
     /// 绑定订阅节点时由这个 Runner 拉起的 sing-box。atexit 和信号处理里要用，所以不隔离到主线程。
     nonisolated(unsafe) private static var singbox: (manager: SingboxProcessManager, profileID: UUID)?
 
+    private static func configurationFactory(credentials: any CredentialStore, features: SPIFeatures,
+                                             diagnostics: SPIDiagnostics, workspace: SafarierWorkspace?) -> WebViewConfigurationFactory {
+        let privacy = CompositePrivacyAdapter([
+            PublicAPIPrivacyAdapter(),
+            SPIPrivacyAdapter(features: features, diagnostics: diagnostics),
+        ])
+        return WebViewConfigurationFactory(credentials: credentials, privacy: privacy, extensionWorkspace: workspace)
+    }
+
+    /// CLI 自身就是独立进程。显示配置必须早于 WebKit 工厂；不进入档案、出站或扩展启动路径。
+    static func checkDevice(_ model: MacDeviceModel?) throws -> Never {
+        let profile = Profile(name: "device check", mode: .ephemeral, deviceModel: model?.id)
+        let diagnostics = SPIDiagnostics()
+        let check = DeviceCheck(model: model, diagnostics: diagnostics)
+        let factory = configurationFactory(credentials: InMemoryCredentialStore(), features: profile.spi,
+                                           diagnostics: diagnostics, workspace: nil)
+        let output = try factory.make(profile: profile, proxy: nil)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        check.measureWindow(profile: profile, output: output, diagnostics: diagnostics)
+        let probe = ProbeController(profile: profile, mode: .device(check), output: output,
+                                    spiFeatures: profile.spi, diagnostics: diagnostics)
+        controller = probe
+        probe.start()
+        app.run()
+        exit(1)
+    }
+
     static func start(arguments: [String]) -> Never {
         // Manager 把 stdout 重定向到日志文件；改成行缓冲，否则进程被结束时最后的输出会丢。
         setvbuf(stdout, nil, _IOLBF, 0)
@@ -163,11 +191,8 @@ enum RunnerMain {
                 relaunch(arguments: arguments, languages: effectiveProfile.languages,
                          timeZoneIdentifier: effectiveProfile.timeZoneIdentifier, resolved: resolvedGeo)
             }
-            let privacy = CompositePrivacyAdapter([
-                PublicAPIPrivacyAdapter(),
-                SPIPrivacyAdapter(features: spiFeatures, diagnostics: diagnostics),
-            ])
-            let factory = WebViewConfigurationFactory(credentials: startup.store, privacy: privacy, extensionWorkspace: workspace)
+            let factory = configurationFactory(credentials: startup.store, features: spiFeatures,
+                                               diagnostics: diagnostics, workspace: workspace)
             var output = try factory.make(profile: effectiveProfile, proxy: proxy)
             if let displayState { output.report.set(displayState, for: .displayCapabilities) }
 
@@ -176,12 +201,10 @@ enum RunnerMain {
                 app.setActivationPolicy(.prohibited)
                 let probe = ProbeController(
                     profile: effectiveProfile,
-                    spec: spec,
+                    mode: .profile(spec, adapter: factory.privacy.identifier, outbound: outbound),
                     output: output,
-                    adapter: factory.privacy.identifier,
                     spiFeatures: spiFeatures,
-                    diagnostics: diagnostics,
-                    outbound: outbound
+                    diagnostics: diagnostics
                 )
                 controller = probe
                 probe.start()

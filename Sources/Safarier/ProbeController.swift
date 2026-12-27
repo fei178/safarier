@@ -10,8 +10,8 @@ import SafarierWebKit
 final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private static let timeout: TimeInterval = 30
     /// 没给 --url 时加载的本地页面；baseURL 只用来给页面一个正常的 https origin，不会发网络请求。
-    private static let blankHTML = "<!doctype html><html><head><meta charset=utf-8><title>Safarier probe</title></head><body></body></html>"
-    private static let blankBaseURL = URL(string: "https://probe.safarier.invalid/")!
+    static let blankHTML = "<!doctype html><html><head><meta charset=utf-8><title>Safarier probe</title></head><body></body></html>"
+    static let blankBaseURL = URL(string: "https://probe.safarier.invalid/")!
 
     /// 主线程和 Worker 各读一遍：进程级设置如果只影响主线程，这里能看出来。
     /// fingerprint 部分只读取 Canvas/WebGL/Audio 的输出并算哈希，用来观察引擎自己的反指纹噪声，不改写任何 API。
@@ -176,36 +176,40 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
     return { main, worker };
     """
 
+    enum Mode {
+        case profile(RunnerLaunchSpec, adapter: String, outbound: [String: Any])
+        case device(DeviceCheck)
+    }
+
     private let profile: Profile
-    private let spec: RunnerLaunchSpec
+    private let mode: Mode
     private var output: WebViewConfigurationFactory.Output
-    private let adapter: String
     private let spiFeatures: SPIFeatures
     private let diagnostics: SPIDiagnostics
-    private let outbound: [String: Any]
     private let window: NSWindow
     private let webView: WKWebView
     private var finished = false
 
     init(
         profile: Profile,
-        spec: RunnerLaunchSpec,
+        mode: Mode,
         output: WebViewConfigurationFactory.Output,
-        adapter: String,
         spiFeatures: SPIFeatures,
-        diagnostics: SPIDiagnostics,
-        outbound: [String: Any]
+        diagnostics: SPIDiagnostics
     ) {
         self.profile = profile
-        self.spec = spec
+        self.mode = mode
         self.output = output
-        self.adapter = adapter
         self.spiFeatures = spiFeatures
         self.diagnostics = diagnostics
-        self.outbound = outbound
         // 屏幕外的窗口：WKWebView 不在窗口里时计时器会被节流，Worker 结果可能拿不到。
-        // 选了模拟机型时视口用机型的推荐尺寸（屏幕外，不用缩小）。
-        let size = profile.deviceModel.flatMap(MacDeviceModel.preset)?.viewportSize ?? CGSize(width: 1280, height: 800)
+        // 旧 probe 保留推荐尺寸；独立检查按普通窗口实际布局的视口测量，外框仍为无边框离屏窗口。
+        let model = profile.deviceModel.flatMap(MacDeviceModel.preset)
+        let size: CGSize
+        switch mode {
+        case .profile: size = model?.viewportSize ?? BrowserSession.defaultContentSize
+        case .device(let check): size = check.probeViewport ?? BrowserSession.defaultContentSize
+        }
         window = NSWindow(
             contentRect: NSRect(origin: CGPoint(x: -10_000, y: -10_000), size: size),
             styleMask: [.borderless],
@@ -217,8 +221,10 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
         window.contentView = webView
         webView.navigationDelegate = self
         webView.uiDelegate = self
-        if let model = profile.deviceModel.flatMap(MacDeviceModel.preset) {
-            self.output.report.set(DeviceSimulation(model: model, diagnostics: diagnostics).apply(to: webView), for: .deviceModel)
+        if let model {
+            let verification = DeviceSimulation(model: model, diagnostics: diagnostics).applyWithEvidence(to: webView)
+            self.output.report.set(verification.state, for: .deviceModel)
+            if case .device(let check) = mode { check.dpr = verification }
         }
     }
 
@@ -233,15 +239,37 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.timeout) { [weak self] in
             self?.finish(status: 2, observed: nil, error: L10n.text("超时（%lld 秒）", Int(Self.timeout)))
         }
-        if let url = spec.startURL {
+        if case .device = mode {
+            webView.loadHTMLString(DeviceCheck.displayHTML, baseURL: Self.blankBaseURL)
+        } else if case .profile(let spec, _, _) = mode, let url = spec.startURL {
             webView.load(URLRequest(url: url))
         } else {
             webView.loadHTMLString(Self.blankHTML, baseURL: Self.blankBaseURL)
         }
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        if case .device = mode, navigationAction.request.url != Self.blankBaseURL {
+            return decisionHandler(.cancel, preferences)
+        }
+        output.prepareNavigationPreferences(preferences)
+        if case .device(let check) = mode {
+            check.navigationPrivacy = SPIPrivacyAdapter.navigationPrivacyEnabled(preferences)
+        }
+        decisionHandler(.allow, preferences)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        webView.callAsyncJavaScript(Self.observeScript, arguments: [:], in: nil, in: .page) { [weak self] result in
+        let script: String
+        switch mode {
+        case .profile: script = Self.observeScript
+        case .device:
+            guard webView.url == Self.blankBaseURL else { return finish(status: 3, observed: nil, error: "unexpectedNavigation") }
+            script = DeviceCheck.observeScript
+        }
+        webView.callAsyncJavaScript(script, arguments: [:], in: nil, in: .page) { [weak self] result in
             switch result {
             case .success(let value):
                 self?.finish(status: 0, observed: value, error: nil)
@@ -262,16 +290,22 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func finish(status: Int32, observed: Any?, error: String?) {
         guard !finished else { return }
         finished = true
+        switch mode {
+        case .device(let check):
+            let document = check.document(report: output.report, frame: window.frame.size, viewport: webView.bounds.size,
+                                          observed: observed as? [String: Any], status: status)
+            write(document, status: status)
+        case .profile(let spec, let adapter, let outbound):
+            finishProfile(spec: spec, adapter: adapter, outbound: outbound, status: status, observed: observed, error: error)
+        }
+    }
+
+    private func finishProfile(spec: RunnerLaunchSpec, adapter: String, outbound: [String: Any],
+                               status: Int32, observed: Any?, error: String?) {
 
         let model = profile.deviceModel.flatMap(MacDeviceModel.preset)
-        let fitted: CGSize = {
-            guard let model else { return BrowserSession.defaultContentSize }
-            let host = DeviceSimulation.hostVisibleFrame.size
-            let screen = host.width > 0 && host.height > 0 ? host : model.viewportSize
-            let available = CGSize(width: screen.width, height: screen.height - BrowserWindowController.chromeHeight)
-            return model.viewport(fitting: available)
-        }()
-        let downscaled = model.map { fitted != $0.viewportSize } ?? false
+        let fit = model.map { BrowserSession.ViewportFit.estimated(for: $0) }
+        let fitted = fit?.actual ?? BrowserSession.defaultContentSize
 
         var document: [String: Any] = [
             "profile": [
@@ -291,7 +325,11 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
                 "configuredScale": model?.scale as Any? ?? NSNull(),
                 "probeWindowSize": [Int(window.frame.width), Int(window.frame.height)],
                 "browserFittedViewport": [Int(fitted.width), Int(fitted.height)],
-                "downscaled": downscaled,
+                "downscaled": model.map { fitted != $0.viewportSize } ?? false,
+                "probeWebViewViewport": [Int(webView.bounds.width), Int(webView.bounds.height)],
+                "browserTargetViewport": fit.map { [Int($0.target.width), Int($0.target.height)] } as Any? ?? NSNull(),
+                "browserFittedViewportIsEstimate": true,
+                "hostDownscaled": fit?.isScaled ?? false,
             ],
             "outbound": outbound,
             "process": [
@@ -320,11 +358,16 @@ final class ProbeController: NSObject, WKNavigationDelegate, WKUIDelegate {
         if let observed { document["observed"] = observed }
         if let error { document["error"] = error }
 
+        write(document, status: status)
+    }
+
+    private func write(_ document: [String: Any], status: Int32) -> Never {
         if let data = try? JSONSerialization.data(withJSONObject: document, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
             FileHandle.standardOutput.write(data)
             FileHandle.standardOutput.write(Data("\n".utf8))
         } else {
-            FileHandle.standardError.write(Data("探针结果无法序列化：\(document)\n".utf8))
+            FileHandle.standardError.write(Data("JSON serialization failed\n".utf8))
+            exit(4)
         }
         exit(status)
     }

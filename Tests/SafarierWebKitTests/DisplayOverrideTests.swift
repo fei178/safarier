@@ -1,6 +1,5 @@
 import XCTest
 import AppKit
-import AVFoundation
 import WebKit
 import SafarierCore
 @testable import SafarierWebKit
@@ -9,20 +8,14 @@ import SafarierCore
 @MainActor
 final class DisplayOverrideTests: XCTestCase {
     private var screen: NSScreen!
-    private var displayID: NSNumber!
-    private var originalP3 = false
-    private var originalRange = ""
-    private var hostFrame = NSRect.zero
-    private var hostVisibleFrame = NSRect.zero
+    private var original: SPIRuntimeBridge.DisplayReadback!
+    private var hostFrame: NSRect { original.screen.frame }
+    private var hostVisibleFrame: NSRect { original.screen.visibleFrame }
 
     override func setUp() async throws {
-        screen = try XCTUnwrap(NSScreen.main)
-        displayID = try XCTUnwrap(screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
         DeviceSimulation.removeDisplayOverride()
-        originalP3 = screen.canRepresent(.p3)
-        originalRange = videoRange()
-        hostFrame = screen.frame
-        hostVisibleFrame = screen.visibleFrame
+        screen = try XCTUnwrap(NSScreen.main)
+        original = try SPIRuntimeBridge.readDisplay().get()
     }
 
     override func tearDown() async throws {
@@ -30,56 +23,358 @@ final class DisplayOverrideTests: XCTestCase {
         NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
     }
 
-    private func videoRange() -> String {
-        (AVPlayer.self as AnyObject).perform(NSSelectorFromString(SFRSymbolDecoder.decode([0x2A, 0x28, 0x3F, 0x3C, 0x3F, 0x28, 0x28, 0x3F, 0x3E, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x1C, 0x35, 0x28, 0x1E, 0x33, 0x29, 0x2A, 0x36, 0x3B, 0x23, 0x29, 0x60])), with: [displayID!])?
-            .takeUnretainedValue() as? String ?? ""
+    private func assertRestored() throws {
+        let restored = try SPIRuntimeBridge.readDisplay().get()
+        XCTAssertFalse(restored.screen.simulatedGeometry.boolValue)
+        XCTAssertNil(DeviceSimulation.displayWorkAreas(for: screen))
+        XCTAssertEqual(restored.screen.frame, hostFrame)
+        XCTAssertEqual(restored.screen.visibleFrame, hostVisibleFrame)
+        XCTAssertEqual(restored.screen.p3.boolValue, original.screen.p3.boolValue)
+        XCTAssertEqual(restored.screen.maxHeadroom, original.screen.maxHeadroom)
+        XCTAssertEqual(restored.screen.currentHeadroom, original.screen.currentHeadroom)
+        XCTAssertEqual(restored.videoRange, original.videoRange)
     }
 
-    func testMacBookProGetsP3AndHDRThenRestores() {
-        let state = DeviceSimulation.installDisplayOverride(for: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
-        XCTAssertEqual(state.name, "active", state.summary)
+    func testMacBookProGetsP3AndHDRThenRestores() throws {
+        let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        XCTAssertEqual(result.state.name, "active", result.state.summary)
+        XCTAssertEqual(result.evidence.compactMapValues(\.observed), [
+            "screen": "1728×1117", "available": "1728×1080", "p3": "true", "hdr": "HDR", "maxEDR": "16", "currentEDR": "2"
+        ])
+        XCTAssertTrue(result.evidence.values.allSatisfy { $0.status == "readbackMatch" && $0.expected == $0.observed })
         XCTAssertTrue(screen.canRepresent(.p3))
         XCTAssertTrue(screen.canRepresent(.sRGB))
-        // 直接是机型的余量，不混入宿主机屏幕的值（宿主机是 XDR 屏时也不会报得更高）。
         XCTAssertEqual(screen.maximumPotentialExtendedDynamicRangeColorComponentValue, 16)
         XCTAssertEqual(screen.maximumExtendedDynamicRangeColorComponentValue, 2)
-        XCTAssertEqual(videoRange(), SFRSymbolDecoder.decode([0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x12, 0x1E, 0x08, 0x6B, 0x6A]))
 
         DeviceSimulation.removeDisplayOverride()
-        XCTAssertEqual(screen.canRepresent(.p3), originalP3)
-        XCTAssertEqual(videoRange(), originalRange)
+        try assertRestored()
     }
 
     /// 非 HDR 机型报 SDR：不管宿主机是不是 XDR 屏，EDR 余量都是 1、视频范围都是 SDR。
     func testMacBookAirGetsP3AndSDREvenOnHDRHost() {
-        XCTAssertEqual(DeviceSimulation.installDisplayOverride(for: .macBookAir13M2, diagnostics: SPIDiagnostics()).name, "active")
+        let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: .macBookAir13M2, diagnostics: SPIDiagnostics())
+        XCTAssertEqual(result.state.name, "active")
         XCTAssertTrue(screen.canRepresent(.p3))
         XCTAssertEqual(screen.maximumPotentialExtendedDynamicRangeColorComponentValue, 1)
         XCTAssertEqual(screen.maximumExtendedDynamicRangeColorComponentValue, 1)
-        XCTAssertEqual(videoRange(), SFRSymbolDecoder.decode([0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08]))
+        XCTAssertEqual(result.evidence["hdr"]?.observed, "SDR")
+        XCTAssertEqual(result.evidence["maxEDR"]?.observed, "1")
+        XCTAssertEqual(result.evidence["currentEDR"]?.observed, "1")
     }
 
     /// Mac Studio 按接 Studio Display（5K Retina、P3、SDR）算。
-    func testMacStudioWithStudioDisplayGetsP3AndSDR() {
+    func testMacStudioWithStudioDisplayGetsP3AndSDR() throws {
         XCTAssertEqual(DeviceSimulation.installDisplayOverride(for: .macStudioM2Ultra, diagnostics: SPIDiagnostics()).name, "active")
         XCTAssertTrue(screen.canRepresent(.p3))
-        XCTAssertEqual(videoRange(), SFRSymbolDecoder.decode([0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08]))
+        XCTAssertEqual(try SPIRuntimeBridge.readDisplay().get().videoRange, "SDR")
     }
 
     /// 接 1080p 普通显示器的 Mac mini：不报 P3，sRGB 照常。
     func testSRGBModelHidesP3() throws {
         let mini = try XCTUnwrap(MacDeviceModel.preset("mac-mini-m2"))
-        XCTAssertEqual(DeviceSimulation.installDisplayOverride(for: mini, diagnostics: SPIDiagnostics()).name, "active")
+        let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: mini, diagnostics: SPIDiagnostics())
+        XCTAssertEqual(result.state.name, "active")
         XCTAssertFalse(screen.canRepresent(.p3))
         XCTAssertTrue(screen.canRepresent(.sRGB))
-        XCTAssertEqual(videoRange(), SFRSymbolDecoder.decode([0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08]))
+        XCTAssertEqual(result.evidence["p3"]?.observed, "false")
+        XCTAssertEqual(result.evidence["hdr"]?.observed, "SDR")
     }
 
-    func testReinstallingReplacesPreviousOverride() {
+    func testReinstallingReplacesPreviousOverride() throws {
         _ = DeviceSimulation.installDisplayOverride(for: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
         _ = DeviceSimulation.installDisplayOverride(for: .macBookAir13M2, diagnostics: SPIDiagnostics())
         XCTAssertTrue(screen.canRepresent(.p3))
-        XCTAssertEqual(videoRange(), SFRSymbolDecoder.decode([0x1B, 0x0C, 0x0C, 0x33, 0x3E, 0x3F, 0x35, 0x08, 0x3B, 0x34, 0x3D, 0x3F, 0x09, 0x1E, 0x08]), "换成 MacBook Air 后不应再报 HDR")
+        XCTAssertEqual(try SPIRuntimeBridge.readDisplay().get().videoRange, "SDR", "换成 MacBook Air 后不应再报 HDR")
+    }
+
+    func testHostGeometryIsNotMistakenForSimulatedReadback() {
+        let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: .macBookPro16M3Max, diagnostics: SPIDiagnostics()) {
+            SPIRuntimeBridge.readDisplay().map { value in
+                var host = value
+                host.screen.simulatedGeometry = false
+                host.screen.visibleFrame.size.height -= 1
+                return host
+            }
+        }
+        XCTAssertEqual(result.state.name, "unverified")
+        XCTAssertEqual(result.evidence["screen"]?.status, "nativeMatch")
+        XCTAssertEqual(result.evidence["available"]?.status, "installedOnly")
+        XCTAssertNil(result.evidence["available"]?.observed)
+        XCTAssertEqual(result.evidence["p3"]?.status, "readbackMatch")
+        XCTAssertEqual(screen.visibleFrame.size, MacDeviceModel.macBookPro16M3Max.availableSize)
+    }
+
+    func testReadbackMismatchesRestoreAllDisplayQueries() throws {
+        let changes: [(String, (inout SPIRuntimeBridge.DisplayReadback) -> Void)] = [
+            ("screen", { $0.screen.frame.size.width -= 1 }),
+            ("available", { $0.screen.visibleFrame.size.height -= 1 }),
+            ("p3", { $0.screen.p3 = false }),
+            ("hdr", { $0.videoRange = "SDR" }),
+            ("maxEDR", { $0.screen.maxHeadroom = $0.screen.maxHeadroom.nextUp }),
+            ("currentEDR", { $0.screen.currentHeadroom = $0.screen.currentHeadroom.nextDown })
+        ]
+        for (key, change) in changes {
+            let diagnostics = SPIDiagnostics()
+            let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: .macBookPro16M3Max, diagnostics: diagnostics) {
+                SPIRuntimeBridge.readDisplay().map { value in
+                    var wrong = value
+                    change(&wrong)
+                    return wrong
+                }
+            }
+            XCTAssertEqual(result.state.name, "degraded")
+            XCTAssertEqual(result.evidence[key]?.status, "mismatch")
+            XCTAssertTrue(result.evidence.filter { $0.key != key }.values.allSatisfy { $0.status == "rolledBack" })
+            XCTAssertTrue(result.state.summary.contains(key))
+            XCTAssertTrue(diagnostics.entries.contains { $0.contains(key) })
+            try assertRestored()
+        }
+    }
+
+    func testReadbackErrorRestoresDisplayAndReportsCause() throws {
+        let result = DeviceSimulation.installDisplayOverrideWithEvidence(for: .macBookAir13M2, diagnostics: SPIDiagnostics()) {
+            .failure(.exception("AVPlayer readback"))
+        }
+        XCTAssertEqual(result.state.name, "degraded")
+        XCTAssertTrue(result.state.summary.contains("AVPlayer readback"))
+        XCTAssertTrue(result.evidence.values.allSatisfy { $0.status == "failed" && $0.observed == nil })
+        try assertRestored()
+    }
+
+    private func simulation(scale: Int) -> DeviceSimulation {
+        let model = MacDeviceModel(id: "test", name: "test", chip: "test", cpuCores: 1, gpuCores: 1,
+                                   viewportWidth: 400, viewportHeight: 300, scale: scale)
+        return DeviceSimulation(model: model, diagnostics: SPIDiagnostics())
+    }
+
+    func testPixelRatioRestoringInitialOverrideReturnsToWindowScale() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let webView = WKWebView()
+        window.contentView = webView
+        window.orderFront(nil)
+        let native = Int(window.backingScaleFactor)
+        let other = native == 2 ? 1 : 2
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), 0)
+        for target in [other, native] {
+            let result = simulation(scale: target).applyWithEvidence(to: webView)
+            XCTAssertEqual(result.evidence["dpr"]?.status, target == native ? "nativeMatch" : "readbackMatch")
+            let stored = try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get()
+            XCTAssertEqual(stored, target == native ? 0 : Double(target))
+            let observed = try await webView.evaluateJavaScript("window.devicePixelRatio")
+            XCTAssertEqual(observed as? Int, target)
+        }
+    }
+
+    func testPixelRatioNativeMatchSkipsOverride() {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let webView = WKWebView()
+        window.contentView = webView
+        let native = Int(window.backingScaleFactor)
+        var reads = 0
+        let result = simulation(scale: native).applyWithEvidence(to: webView) {
+            reads += 1
+            return .success(0)
+        }
+        XCTAssertEqual(reads, 1, "原生一致也要检查旧覆盖，不应有写后回读")
+        XCTAssertEqual(result.evidence["dpr"]?.status, "nativeMatch")
+        XCTAssertEqual(result.evidence["dpr"]?.observed, String(native))
+    }
+
+    func testPixelRatioTracksBothScreenScalesWithoutRepeatedWrites() {
+        for target in [1, 2] {
+            let simulation = simulation(scale: target)
+            let native = Double(target), other = native == 2 ? 1.0 : 2.0
+            var stored = 0.0
+            var writes: [Double] = []
+            func apply(_ backing: Double?, status: String) {
+                let result = simulation.applyPixelRatio(backingScale: backing, readScale: { .success(stored) }) {
+                    stored = $0
+                    writes.append($0)
+                    return .success(())
+                }
+                XCTAssertEqual(result.state.name, "active")
+                XCTAssertEqual(result.evidence["dpr"]?.status, status)
+                XCTAssertEqual(result.evidence["dpr"]?.observed, String(target))
+            }
+            apply(native, status: "nativeMatch")
+            XCTAssertTrue(writes.isEmpty)
+            apply(other, status: "readbackMatch")
+            apply(other, status: "readbackMatch")
+            apply(nil, status: "readbackMatch")
+            XCTAssertEqual(writes, [native])
+            apply(native, status: "nativeMatch")
+            apply(native, status: "nativeMatch")
+            XCTAssertEqual(writes, [native, 0])
+            stored = other // 不能只看窗口比例；这次已有一份冲突的覆盖。
+            apply(native, status: "nativeMatch")
+            apply(other, status: "readbackMatch")
+            XCTAssertEqual(writes, [native, 0, 0, native])
+        }
+    }
+
+    func testPixelRatioNativeScaleNeedsEvidenceOfClearedOverride() {
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        let missing = simulation.applyPixelRatio(backingScale: 2, readScale: { .failure(.missingSelector("getter")) }) { _ in
+            XCTFail("原覆盖未知时不能盲目清除")
+            return .success(())
+        }
+        XCTAssertEqual(missing.state.name, "unverified")
+        XCTAssertEqual(missing.evidence["dpr"]?.status, "unverified")
+        XCTAssertNil(missing.evidence["dpr"]?.observed)
+        var writes: [Double] = []
+        let failed = simulation.applyPixelRatio(backingScale: 2, readScale: { .success(2) }) {
+            writes.append($0)
+            return .success(())
+        }
+        XCTAssertEqual(writes, [0, 2])
+        XCTAssertEqual(failed.state.name, "degraded")
+        XCTAssertEqual(failed.evidence["dpr"]?.status, "mismatch")
+    }
+
+    func testPixelRatioSetterExceptionRestoresAndVerifiesPreviousValue() {
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        var stored = 1.0
+        var reads = 0
+        let result = simulation.applyPixelRatio(backingScale: 1, readScale: {
+            reads += 1
+            return .success(stored)
+        }) {
+            stored = $0
+            return $0 == 2 ? .failure(.exception("DPR setter")) : .success(())
+        }
+        XCTAssertEqual(stored, 1)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(result.state.name, "degraded")
+        XCTAssertTrue(result.state.summary.contains("DPR setter"))
+        XCTAssertEqual(result.evidence["dpr"]?.status, "failed")
+        XCTAssertNil(result.evidence["dpr"]?.observed)
+    }
+
+    func testPixelRatioMissingReadbackRestoresKnownOverrideWithoutReportingMatch() {
+        var writes: [Double] = []
+        var reads = 0
+        let result = simulation(scale: 2).applyPixelRatio(backingScale: 2, readScale: {
+            reads += 1
+            return reads == 1 ? .success(1) : .failure(.missingSelector("getter"))
+        }) {
+            writes.append($0)
+            return .success(())
+        }
+        XCTAssertEqual(writes, [0, 1])
+        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(result.state.name, "unverified")
+        XCTAssertEqual(result.evidence["dpr"]?.status, "unverified")
+        XCTAssertNil(result.evidence["dpr"]?.observed)
+        XCTAssertTrue(result.state.summary.contains(L10n.text("无法确认原像素比覆盖已恢复：%@", "getter")))
+    }
+
+    func testPixelRatioReportsFailedRollbackSeparatelyFromTheReadbackError() {
+        var writes: [Double] = []
+        let result = simulation(scale: 2).applyPixelRatio(backingScale: 1, readScale: {
+            writes.isEmpty ? .success(1) : .failure(.exception("readback failed"))
+        }) {
+            writes.append($0)
+            return $0 == 1 ? .failure(.exception("rollback failed")) : .success(())
+        }
+        XCTAssertEqual(writes, [2, 1])
+        XCTAssertEqual(result.state.name, "degraded")
+        XCTAssertTrue(result.state.summary.contains("readback failed"))
+        XCTAssertTrue(result.state.summary.contains("rollback failed"))
+        XCTAssertNil(result.evidence["dpr"]?.observed)
+    }
+
+    func testPixelRatioReadbackEvidence() throws {
+        let webView = WKWebView()
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        let result = simulation.applyWithEvidence(to: webView)
+        if result.state.name == "unavailable" { throw XCTSkip(result.state.summary) }
+        XCTAssertEqual(result.evidence["dpr"]?.status, "readbackMatch")
+        XCTAssertEqual(result.evidence["dpr"]?.observed, "2")
+        let unreadable = simulation.applyWithEvidence(to: webView) { .failure(.missingSelector("getter")) }
+        XCTAssertEqual(unreadable.state.name, "unverified")
+        XCTAssertEqual(unreadable.evidence["dpr"]?.status, "installedOnly")
+        XCTAssertNil(unreadable.evidence["dpr"]?.observed)
+        XCTAssertEqual(unreadable.evidence["dpr"]?.detail, "getter")
+    }
+
+    func testPixelRatioOriginalReadExceptionLeavesOverrideUntouched() throws {
+        let webView = WKWebView()
+        try SPIRuntimeBridge.setDouble(1, DeviceSimulation.setter, on: webView).get()
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        var reads = 0
+        let result = simulation.applyWithEvidence(to: webView) {
+            reads += 1
+            return .failure(.exception("DPR original"))
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(result.state.name, "degraded")
+        XCTAssertEqual(result.evidence["dpr"]?.status, "failed")
+        XCTAssertNil(result.evidence["dpr"]?.observed)
+        XCTAssertTrue(result.state.summary.contains("DPR original"))
+        XCTAssertTrue(simulation.diagnostics.entries.contains { $0.contains("DPR original") })
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), 1)
+    }
+
+    func testPixelRatioUnsupportedGetterDoesNotMaskReadbackException() throws {
+        let webView = WKWebView()
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        var reads = 0
+        let result = simulation.applyWithEvidence(to: webView) {
+            reads += 1
+            return reads == 1 ? .failure(.missingSelector("getter")) : .failure(.exception("DPR readback"))
+        }
+        XCTAssertEqual(result.state.name, "degraded")
+        XCTAssertEqual(result.evidence["dpr"]?.status, "failed")
+        XCTAssertTrue(result.state.summary.contains("DPR readback"))
+        XCTAssertTrue(simulation.diagnostics.entries.contains { $0.contains("DPR readback") })
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), 2, "原值未知时不能猜测清除值")
+    }
+
+    func testPixelRatioMismatchRestoresOnlyAffectedWebView() throws {
+        let webView = WKWebView()
+        let other = WKWebView()
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        let otherResult = simulation.applyWithEvidence(to: other)
+        if otherResult.state.name == "unavailable" { throw XCTSkip(otherResult.state.summary) }
+        try SPIRuntimeBridge.setDouble(1, DeviceSimulation.setter, on: webView).get()
+        let original = try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get()
+        var reads = 0
+        let mismatch = simulation.applyWithEvidence(to: webView) {
+            reads += 1
+            let actual = SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView)
+            if reads == 2 {
+                XCTAssertEqual(try? actual.get(), 2)
+                return .success(1.5)
+            }
+            return actual
+        }
+        XCTAssertEqual(mismatch.state.name, "degraded")
+        XCTAssertEqual(mismatch.evidence["dpr"]?.status, "mismatch")
+        XCTAssertEqual(mismatch.evidence["dpr"]?.observed, "1.5")
+        XCTAssertEqual(reads, 3, "写回原值后要再次核验")
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), original)
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: other).get(), 2)
+    }
+
+    func testPixelRatioReadbackErrorRestoresOriginalValue() throws {
+        let webView = WKWebView()
+        let simulation = DeviceSimulation(model: .macBookPro16M3Max, diagnostics: SPIDiagnostics())
+        let original = try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get()
+        var reads = 0
+        let failed = simulation.applyWithEvidence(to: webView) {
+            reads += 1
+            if reads == 2 { return .failure(.exception("DPR readback")) }
+            return SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView)
+        }
+        XCTAssertEqual(failed.state.name, "degraded")
+        XCTAssertEqual(failed.evidence["dpr"]?.status, "failed")
+        XCTAssertTrue(failed.state.summary.contains("DPR readback"))
+        XCTAssertEqual(try SPIRuntimeBridge.getDouble(DeviceSimulation.getter, on: webView).get(), original)
     }
 
     // MARK: - 显示器几何（Issue #1）
@@ -115,6 +410,7 @@ final class DisplayOverrideTests: XCTestCase {
         XCTAssertTrue(screen.canRepresent(.p3))
         XCTAssertEqual(screen.frame, hostFrame)
         XCTAssertEqual(screen.visibleFrame, hostVisibleFrame)
+        XCTAssertNil(DeviceSimulation.displayWorkAreas(for: screen))
     }
 
     /// 窗口布局不受模拟影响：AppKit 自己居中、约束窗口时用宿主机的真实屏幕，hostVisibleFrame 也一直是真实值。
@@ -137,6 +433,9 @@ final class DisplayOverrideTests: XCTestCase {
         XCTAssertEqual(window.frame, centered, "AppKit 居中按宿主机屏幕，不按 2560×1440")
         XCTAssertEqual(window.constrainFrameRect(offscreen, to: screen), constrained, "AppKit 约束窗口按宿主机可用区域")
         XCTAssertEqual(DeviceSimulation.hostVisibleFrame, hostVisibleFrame, "模拟期间 hostVisibleFrame 仍是宿主机的值")
+        let areas = try XCTUnwrap(DeviceSimulation.displayWorkAreas(for: screen))
+        XCTAssertEqual(areas.host, hostVisibleFrame)
+        XCTAssertEqual(areas.target, CGRect(origin: .zero, size: studio.availableSize))
     }
 
     /// 端到端：关闭高级隐私保护时，网页的 screen / avail 就是目标显示器（WebKit 原生从 ScreenProperties 算出，不注入脚本）。

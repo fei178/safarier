@@ -69,7 +69,7 @@ enum DisplayText {
     static func spi(_ feature: SPIFeatures) -> (title: String, detail: String) {
         switch feature {
         case .fingerprintingProtections:
-            return (L10n.text("高级隐私保护"), L10n.text("开启起源浏览器原生反指纹保护，对 Canvas、WebGL、Audio 采样按会话加噪，并隐藏真实窗口外框尺寸"))
+            return (L10n.text("高级隐私保护"), L10n.text("请求 WebKit 高级隐私保护。窗口尺寸可能按隐私策略收敛，Canvas、WebGL 和音频行为需分别验证。"))
         case .engineTimeZone:
             return (L10n.text("引擎层时区同步"), L10n.text("将网页与 Worker 内的 JavaScript 时区同步为当前环境的时区设置"))
         case .disableWebRTC:
@@ -85,20 +85,18 @@ enum DisplayText {
         }
     }
 
-    /// `1728×1117 pt（Retina 3456×2234 px）`
-    static func viewport(_ model: MacDeviceModel) -> String {
-        let points = "\(model.viewportWidth)×\(model.viewportHeight)"
-        return model.scale == 1
-            ? "\(points) px"
-            : L10n.text("%@ pt（Retina %lld×%lld px）", points, model.pixelWidth, model.pixelHeight)
+    static func viewport(_ size: CGSize) -> String {
+        L10n.text("%lld×%lld pt", Int(size.width), Int(size.height))
     }
 
     static func hardware(_ model: MacDeviceModel) -> String {
-        L10n.text("%lld 核 CPU · %@ %lld 核 GPU", model.cpuCores, model.chip, model.gpuCores)
+        L10n.text("%@ · %lld 核 CPU · %lld 核 GPU", model.chip, model.cpuCores, model.gpuCores)
     }
 
-    /// 内建屏能力：P3 色域、HDR。
-    /// `2560×1440 pt（可用 2560×1415）· P3 色域 · SDR`
+    static func display(_ model: MacDeviceModel) -> String {
+        model.externalDisplay.map { L10n.text("假设外接 %@", $0) } ?? L10n.text("内建屏")
+    }
+
     static func screen(_ model: MacDeviceModel) -> String {
         let traits: String
         switch (model.displayP3, model.displayHDR) {
@@ -106,18 +104,9 @@ enum DisplayText {
         case (true, false): traits = L10n.text("P3 色域 · SDR")
         default: traits = L10n.text("sRGB · SDR（普通显示器）")
         }
-        return L10n.text("%lld×%lld pt（可用 %lld×%lld）· %@",
-                         model.screenWidth, model.screenHeight, model.availWidth, model.availHeight, traits)
+        return L10n.text("%lld×%lld pt（可用 %lld×%lld）· DPR %lld · %@",
+                         model.screenWidth, model.screenHeight, model.availWidth, model.availHeight, model.scale, traits)
     }
-
-    /// 网页实际读到的值（和这款机型上的真 Safari 一致）。
-    static func webVisible(_ model: MacDeviceModel) -> String {
-        L10n.text("%lld 核 · %@ · devicePixelRatio %lld",
-                  MacDeviceModel.webVisibleCPUCores(), MacDeviceModel.webVisibleGPU, model.scale)
-    }
-
-    /// 机型模拟实际做了什么（2026-10-24 本机与真 Safari 对比实测）。
-    static let deviceModelNote = L10n.text("视口尺寸和纵横比、devicePixelRatio、显示器分辨率与可用区域、P3 色域和 HDR（网页的 color-gamut / dynamic-range 媒体查询）按机型设置，宿主机屏幕放不下时初始窗口等比缩小。高级隐私保护和机型互不影响：开启时网页的 screen 和 outer 尺寸随视口收敛；关闭时网页的 screen 报目标机型显示器的分辨率（台式机按搭配的显示器算），可用高度扣掉菜单栏。WebKit 报告 4 或 8 个 CPU 核心，GPU 显示为「Apple GPU」。")
 
     static let followProxy = L10n.text("跟随代理（按出口 IP 自动匹配）")
 

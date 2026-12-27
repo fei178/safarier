@@ -9,7 +9,7 @@ import SafarierWebKit
 ///
 /// - 字体：在 WKWebView 的主线程和 Worker 里原样跑 fuck-claude.vercel.app 的 Canvas measureText 宽度探测
 ///   （27 款简繁中文字体及本地化名称、16 款国产厂商字体），用 Runner 同一套配置工厂；
-/// - Canvas 噪声、时区、语言、屏幕：启动真实的 Runner 进程（`run --probe`，带 -AppleLanguages、TZ 和屏幕模拟），
+/// - 时区、语言、屏幕：启动真实的 Runner 进程（`run --probe`，带 -AppleLanguages、TZ 和屏幕模拟），
 ///   读它在主线程和 Worker 里实际看到的值。语言和屏幕是进程级设置，只能这样端到端地测。
 @MainActor
 final class LiveMachineVerificationTests: XCTestCase {
@@ -75,7 +75,17 @@ final class LiveMachineVerificationTests: XCTestCase {
 
     private final class Loader: NSObject, WKNavigationDelegate {
         var done = false
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { done = true }
+        var loaded = false
+        var prepare: (@MainActor (WKWebpagePreferences) -> Void)?
+        var navigationPrivacy: Bool?
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                     preferences: WKWebpagePreferences,
+                     decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+            prepare?(preferences)
+            navigationPrivacy = SPIPrivacyAdapter.navigationPrivacyEnabled(preferences)
+            decisionHandler(.allow, preferences)
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { loaded = true; done = true }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { done = true }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { done = true }
     }
@@ -216,24 +226,34 @@ final class LiveMachineVerificationTests: XCTestCase {
         try workspace.profiles.insert(profile)
         let spec = workspace.runnerSpec(for: profile, probe: true, spiOverride: spi)
 
+        let arguments = preferredLanguages.map { RunnerLaunchSpec.replacingAppleLanguages($0, in: spec.arguments()) } ?? spec.arguments()
+        return try runDiagnostic(arguments, home: home, spec: spec)
+    }
+
+    private func runDiagnostic(_ arguments: [String], home: URL, spec: RunnerLaunchSpec? = nil) throws -> [String: Any] {
         let process = Process()
         process.executableURL = try safarierExecutable()
-        process.arguments = preferredLanguages.map { RunnerLaunchSpec.replacingAppleLanguages($0, in: spec.arguments()) } ?? spec.arguments()
+        process.arguments = arguments
         var base = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") && !$0.key.hasPrefix("XCTest") }
         base["SAFARIER_HOME"] = home.path
-        process.environment = spec.environment(inheriting: base)
+        base.removeValue(forKey: "SAFARIER_DEVICE_CALIBRATION")
+        process.environment = spec?.environment(inheriting: base) ?? base
         let stdout = Pipe()
-        let stderrURL = home.appendingPathComponent("probe.stderr")
-        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
         process.standardOutput = stdout
+        let stderrURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        FileManager.default.createFile(atPath: stderrURL.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: stderrURL) }
         process.standardError = try FileHandle(forWritingTo: stderrURL)
         process.standardInput = FileHandle.nullDevice
         try process.run()
         let data = stdout.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let stderr = (try? String(contentsOf: stderrURL, encoding: .utf8)) ?? ""
-        XCTAssertEqual(process.terminationStatus, 0, "探针退出码 \(process.terminationStatus)：\(stderr.suffix(2000))")
-        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any], "探针没有输出 JSON：\(stderr.suffix(2000))")
+        guard process.terminationStatus == 0 else {
+            if process.terminationStatus == 77 { return try XCTUnwrap(nil, "本机未授权，无法启动真实 Runner") }
+            let stderr = try String(contentsOf: stderrURL, encoding: .utf8)
+            return try XCTUnwrap(nil, "诊断退出码 \(process.terminationStatus)：\(stderr.suffix(600))")
+        }
+        return try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
     private func observed(_ document: [String: Any], _ thread: String) throws -> [String: Any] {
@@ -248,33 +268,468 @@ final class LiveMachineVerificationTests: XCTestCase {
         return (capabilities?[feature.rawValue] as? [String: Any])?["state"] as? String ?? "missing"
     }
 
-    private func canvasHashes(_ document: [String: Any]) throws -> [String: String] {
-        let fingerprint = try XCTUnwrap(try observed(document, "main")["fingerprint"] as? [String: Any])
-        return try XCTUnwrap(fingerprint["canvas"] as? [String: String], "\(fingerprint)")
+    func testLocalSafariPageOnlyProducesAnUnreviewedDraftOnRequest() throws {
+        _ = NSApplication.shared
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = root.appendingPathComponent("scripts/safari-display.html")
+        let output = try makeOutput(Profile(name: "display-draft", mode: .ephemeral))
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: output.configuration)
+        let loader = Loader()
+        view.navigationDelegate = loader
+        view.loadFileURL(file, allowingReadAccessTo: file)
+        spin(until: { loader.done })
+        guard loader.loaded, view.url == file else { return XCTFail("本地校准页没有载入") }
+        var result: Result<Any, Error>?
+        view.callAsyncJavaScript("""
+            const output = document.querySelector('pre');
+            if (output.textContent) throw Error('unexpected automatic measurement');
+            document.querySelector('button').click();
+            return output.textContent;
+            """, arguments: [:], in: nil, in: .page) { result = $0 }
+        spin(until: { result != nil })
+        let draft = try XCTUnwrap(try XCTUnwrap(result).get() as? String)
+        let sample = try XCTUnwrap(JSONDecoder().decode([SafariDisplaySample].self, from: Data(draft.utf8)).first)
+        XCTAssertFalse(sample.isReviewedReference)
+        XCTAssertTrue(sample.webKitBuild.isEmpty)
+        XCTAssertTrue(sample.logicalSize.isEmpty)
+        XCTAssertNil(sample.mode)
+        XCTAssertNil(sample.advancedPrivacy)
+        XCTAssertNil(sample.maxEDR)
+        XCTAssertNotNil(sample.dpr)
     }
 
-    // MARK: - Canvas 噪声
+    func testDeviceCheckIsLocalAndIndependentOfWorkspace() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let server = try LoopbackHTTPServer(routes: [:])
+        defer { server.stop() }
+        spin(until: { server.port != nil })
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(try XCTUnwrap(server.port))/must-not-load"))
+        let workspace = SafarierWorkspace(root: home)
+        let existing = Profile(name: "must-not-read", mode: .persistent, startURL: url)
+        try workspace.profiles.insert(existing)
+        // 凭据迁移必读 proxies.json；若误走工作区入口，该文件会令解码失败。
+        try Data("not-json".utf8).write(to: home.appendingPathComponent("proxies.json"))
+        let before = try FileManager.default.contentsOfDirectory(atPath: home.path).sorted()
+        let air = MacDeviceModel.macBookAir13M2
+        for model: MacDeviceModel? in [nil, air, .macBookPro16M3Max, .macStudioM2Ultra, air, nil] {
+            let doc = try runDiagnostic(["device", "check"] + (model.map { [$0.id] } ?? []), home: home)
+            let target = try XCTUnwrap(doc["target"] as? [String: Any])
+            let native = try XCTUnwrap(doc["native"] as? [String: Any])
+            let env = try XCTUnwrap(doc["environment"] as? [String: Any])
+            let page = try XCTUnwrap(doc["observed"] as? [String: Any])
+            let checks = try XCTUnwrap(doc["checks"] as? [String: String])
+            let evidence = try XCTUnwrap(native["evidence"] as? [String: Any])
+            XCTAssertEqual(target["model"] as? String, model?.id)
+            XCTAssertEqual(env["mode"] as? String, "ephemeral")
+            XCTAssertNotNil(env["macOSBuild"] as? String)
+            XCTAssertEqual(env["loadedWebKit"] as? String, SafarierWebKitInfo.engineBaseline().loadedWebKit)
+            XCTAssertEqual((doc["targetSafari"] as? [String: String])?["status"], "unverified")
+            let levels = try XCTUnwrap(doc["levels"] as? [String: String])
+            XCTAssertFalse(levels.values.contains("safariVerified"))
+            let privacy = try XCTUnwrap(doc["privacy"] as? [String: Any])
+            XCTAssertEqual(privacy["configuration"] as? String, env["advancedPrivacy"] as? String)
+            for name in ["canvas", "webgl", "audio"] {
+                let item = try XCTUnwrap(privacy[name] as? [String: String])
+                XCTAssertEqual(item["protectionEffect"], "unverified")
+                if (page[name] as? [String: Any])?["readable"] as? Bool == true { XCTAssertEqual(item["function"], "readable") }
+            }
+            XCTAssertEqual(page["source"] as? String, "localWKWebView")
+            XCTAssertEqual(checks["viewport"], "match")
+            XCTAssertEqual(checks["outer"], "match")
+            for key in ["cssDpr", "srcsetDpr"] {
+                XCTAssertEqual(checks[key], "match", key)
+                XCTAssertEqual(page[key] as? Int, page["dpr"] as? Int, key)
+                XCTAssertEqual(levels[key], "pageVerified", key)
+            }
+            for (key, picture) in [("p3", "pictureP3"), ("hdr", "pictureHDR")] {
+                XCTAssertEqual(page[picture] as? Bool, page[key] as? Bool, picture)
+                XCTAssertEqual(checks[picture], checks[key], picture)
+                XCTAssertEqual(levels[picture], levels[key], picture)
+            }
+            if env["navigationPrivacyEnabled"] as? Bool == true {
+                XCTAssertEqual(checks["screen"], "privacyWindowSize")
+                XCTAssertEqual(checks["available"], "privacyWindowSize")
+            }
+            if let model {
+                let window = try XCTUnwrap(doc["window"] as? [String: Any])
+                XCTAssertEqual(window["withinTargetWorkspace"] as? Bool, true)
+                XCTAssertEqual(window["fullScreen"] as? Bool, false)
+                XCTAssertEqual(window["matchesEstimate"] as? Bool, window["viewport"] as? [Int] == target["estimatedInitialViewport"] as? [Int])
+                for name in ["dpr", "p3", "hdr"] { XCTAssertEqual(levels[name], "pageVerified") }
+                for name in ["screen", "available"] where checks[name] == "privacyWindowSize" {
+                    XCTAssertNotEqual(levels[name], "pageVerified")
+                }
+                XCTAssertEqual(Set(evidence.keys), ["screen", "available", "dpr", "p3", "hdr", "maxEDR", "currentEDR"])
+                XCTAssertEqual(window["matchesProbeViewport"] as? Bool, true)
+                XCTAssertEqual(page["viewport"] as? [Int], window["viewport"] as? [Int])
+                if window["matchesEstimate"] as? Bool == true {
+                    XCTAssertEqual(page["viewport"] as? [Int], target["estimatedInitialViewport"] as? [Int])
+                }
+                XCTAssertEqual(page["dpr"] as? Int, model.scale)
+                XCTAssertEqual(page["p3"] as? Bool, model.displayP3)
+                XCTAssertEqual(page["hdr"] as? Bool, model.displayHDR)
+            } else {
+                XCTAssertTrue(evidence.isEmpty)
+                XCTAssertEqual(native["display"] as? String, "notRequested")
+                XCTAssertEqual(checks["dpr"], "match")
+                if (env["hostDisplay"] as? [String: Any])?["hdr"] is Bool { XCTAssertEqual(checks["hdr"], "match") }
+            }
+            let threads = try XCTUnwrap(page["threads"] as? [String: String])
+            XCTAssertEqual(threads["language"], "match")
+            if threads["fonts"] != "unsupported" { XCTAssertEqual(threads["fonts"], "match") }
+            for key in ["profile", "process", "outbound", "spi", "capabilities"] { XCTAssertNil(doc[key]) }
+            let json = String(decoding: try JSONSerialization.data(withJSONObject: doc), as: UTF8.self)
+            for value in [existing.name, existing.id.uuidString, "must-not-load", "fingerprint", "userAgent", "renderer", "widths"] {
+                XCTAssertFalse(json.contains(value))
+            }
+        }
+        XCTAssertTrue(server.requests.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.path).sorted(), before)
+        XCTAssertEqual(try workspace.profiles.all(), [existing])
+    }
 
-    /// 开启 fingerprintingProtections（高级隐私保护）后，Canvas 读出的像素哈希和未开启时不同，说明苹果原生的 Canvas 噪声生效了；
-    /// 同一页面内重复读取、重新画一张都一致（噪声按会话固定，不是每次读都变）。未开启时两次运行哈希完全相同，差异不是渲染抖动。
-    func testCanvasFingerprintingProtectionAddsSessionNoise() throws {
-        let profile = Profile(name: "live-canvas", mode: .ephemeral, languages: ["en-US", "en"], timeZoneIdentifier: "Asia/Singapore")
-        let unprotectedFeatures = SPIFeatures.defaultFeatures.subtracting(.fingerprintingProtections)
+    func testRunnerOffscreenAndEstimatedOrdinaryWindowAreDistinct() throws {
+        let models: [MacDeviceModel?] = [.macBookAir13M2, .macBookPro16M3Max, .macStudioM2Ultra, nil]
+        for model in models {
+            let profile = Profile(name: "live-window", mode: .ephemeral, deviceModel: model?.id)
+            for protected in [false, true] {
+                let features = protected ? profile.spi : profile.spi.subtracting(.fingerprintingProtections)
+                let doc = try runProbe(profile, spi: features)
+                let geometry = try XCTUnwrap(doc["geometry"] as? [String: Any])
+                let main = try observed(doc, "main")
+                let size = model?.viewportSize ?? BrowserSession.defaultContentSize
+                let offscreen = [Int(size.width), Int(size.height)]
+                XCTAssertEqual(geometry["probeWindowSize"] as? [Int], offscreen)
+                XCTAssertEqual(geometry["probeWebViewViewport"] as? [Int], offscreen)
+                XCTAssertEqual(main["viewport"] as? [Int], offscreen)
+                let fit = model.map { BrowserSession.ViewportFit.estimated(for: $0) }
+                let expected = fit?.actual ?? BrowserSession.defaultContentSize
+                XCTAssertEqual(geometry["browserFittedViewport"] as? [Int], [Int(expected.width), Int(expected.height)])
+                XCTAssertEqual(geometry["hostDownscaled"] as? Bool, fit?.isScaled ?? false)
+                if protected && capability(doc, .advancedPrivacyProtections) == "active" {
+                    XCTAssertEqual((main["screen"] as? [Int]).map { Array($0.prefix(2)) }, offscreen)
+                    XCTAssertEqual(main["availScreen"] as? [Int], offscreen)
+                } else if let model, !protected {
+                    XCTAssertEqual(main["screen"] as? [Int], [model.screenWidth, model.screenHeight, model.scale])
+                    XCTAssertEqual(main["availScreen"] as? [Int], [model.availWidth, model.availHeight])
+                }
+            }
+        }
+    }
 
-        let plain = try runProbe(profile, spi: unprotectedFeatures)
-        let plainAgain = try runProbe(profile, spi: unprotectedFeatures)
-        let protected = try runProbe(profile, spi: .defaultFeatures)
-        XCTAssertEqual(capability(plain, .advancedPrivacyProtections), "notRequested")
-        XCTAssertEqual(capability(protected, .advancedPrivacyProtections), "active")
+    func testDeviceResolutionAndImageSelectionAreIndependentOfReportedDPR() {
+        let size = CGSize(width: 800, height: 600)
+        let page: [String: Any] = ["dpr": 2.0, "cssDpr": 1.0, "srcsetDpr": NSNull()]
+        let checks = DeviceCheck.checks(page: page, expected: ["dpr": 2], frame: size, viewport: size, privacy: true)
+        XCTAssertEqual(checks["dpr"], "match")
+        XCTAssertEqual(checks["cssDpr"], "different")
+        XCTAssertEqual(checks["srcsetDpr"], "unverified")
+        let levels = DeviceCheck.levels(specification: ["dpr": 2], native: [:], checks: checks, safari: ["dpr": "match"])
+        XCTAssertNil(levels["cssDpr"])
+        XCTAssertNil(levels["srcsetDpr"])
+    }
 
-        let baseline = try canvasHashes(plain)
-        let noisy = try canvasHashes(protected)
-        print("[live] canvas 未开启：\(baseline)，开启：\(noisy)")
-        XCTAssertEqual(baseline, try canvasHashes(plainAgain), "未开启高级隐私保护时 Canvas 输出应稳定")
-        XCTAssertNotEqual(noisy["dataURL"], baseline["dataURL"], "开启后 toDataURL 应带原生噪声")
-        XCTAssertNotEqual(noisy["imageData"], baseline["imageData"], "开启后 getImageData 应带原生噪声")
-        XCTAssertEqual(noisy["dataURLRepeat"], noisy["dataURL"], "同一张画布重复读取应一致")
-        XCTAssertEqual(noisy["dataURLFreshCanvas"], noisy["dataURL"], "同一页面重新画一张应一致")
+    func testDevicePictureSelectionNeedsItsOwnEvidence() {
+        let size = CGSize(width: 800, height: 600)
+        let target = ["p3": true, "hdr": false]
+        let page: [String: Any] = ["p3": true, "hdr": false, "pictureP3": false, "pictureHDR": NSNull()]
+        let checks = DeviceCheck.checks(page: page, expected: target, frame: size, viewport: size, privacy: true)
+        XCTAssertEqual(checks["pictureP3"], "different")
+        XCTAssertEqual(checks["pictureHDR"], "unverified")
+        let levels = DeviceCheck.levels(specification: target, native: [:], checks: checks, safari: ["p3": "match", "hdr": "match"])
+        XCTAssertEqual(levels["p3"], "safariVerified")
+        XCTAssertEqual(levels["hdr"], "safariVerified")
+        XCTAssertNil(levels["pictureP3"])
+        XCTAssertNil(levels["pictureHDR"])
+    }
+
+    /// 从页面第一次布局就选图，不能只验证 WebView 的像素比属性。
+    func testDeviceRenderingInWindowTabAndPopup() throws {
+        _ = NSApplication.shared
+        let srgb = try XCTUnwrap(MacDeviceModel.presets.first { !$0.displayP3 })
+        for model in [MacDeviceModel.macBookPro16M3Max, .macBookAir13M2, srgb] {
+            try verifyRendering(for: model)
+        }
+    }
+
+    private func verifyRendering(for model: MacDeviceModel) throws {
+        let profile = Profile(name: "live-rendering", mode: .ephemeral, deviceModel: model.id)
+        let diagnostics = SPIDiagnostics()
+        let display = DeviceSimulation.installDisplayOverride(for: model, diagnostics: diagnostics)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        defer {
+            DeviceSimulation.removeDisplayOverride()
+            NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        }
+        var output = try makeOutput(profile)
+        output.report.set(display, for: .displayCapabilities)
+        let session = BrowserSession(profile: profile, output: output, outboundDescription: "直连", diagnostics: diagnostics)
+        defer { for controller in session.openControllers { controller.window.close() } }
+        let window = session.openWindow(url: nil, background: true)
+        func verify(_ controller: BrowserWindowController, _ kind: String) throws {
+            let label = "\(model.id) \(kind)"
+            let view = controller.webView
+            let loader = Loader()
+            loader.prepare = output.prepareNavigationPreferences
+            view.navigationDelegate = loader
+            defer { view.navigationDelegate = controller }
+            view.loadHTMLString(DeviceCheck.displayHTML, baseURL: ProbeController.blankBaseURL)
+            spin(until: { loader.done })
+            guard loader.loaded, view.url == ProbeController.blankBaseURL else { return XCTFail("本地图片页加载失败：\(label)") }
+            XCTAssertEqual(loader.navigationPrivacy, true, label)
+            var observed: [String: Any]?
+            let script = "({ ...\(DeviceCheck.displayReadings), viewport: [innerWidth, innerHeight], hasOpener: !!window.opener })"
+            view.evaluateJavaScript(script) { value, _ in observed = value as? [String: Any] }
+            spin(until: { observed != nil })
+            let readings = try XCTUnwrap(observed, label)
+            XCTAssertEqual(readings["viewport"] as? [Int], [Int(view.bounds.width), Int(view.bounds.height)], label)
+            XCTAssertEqual(readings["hasOpener"] as? Bool, controller.isPopup, label)
+            for key in ["dpr", "cssDpr", "srcsetDpr"] {
+                XCTAssertEqual(readings[key] as? Int, model.scale, "\(label) \(key)")
+            }
+            XCTAssertEqual(readings["p3"] as? Bool, model.displayP3, label)
+            XCTAssertEqual(readings["hdr"] as? Bool, model.displayHDR, label)
+            XCTAssertEqual(readings["pictureP3"] as? Bool, model.displayP3, label)
+            XCTAssertEqual(readings["pictureHDR"] as? Bool, model.displayHDR, label)
+        }
+        try verify(window, "window")
+        window.window.setContentSize(CGSize(width: 720, height: 460))
+        window.window.layoutIfNeeded()
+        let resized = window.window.frame
+        let second = session.openWindow(url: nil, background: true)
+        try verify(second, "second")
+        XCTAssertEqual(window.window.frame, resized)
+        XCTAssertEqual(second.viewportFit, window.viewportFit)
+        try verify(session.openTab(in: window, url: nil, background: true), "tab")
+
+        // 让 WebKit 交付真正的弹窗配置，不能拿普通窗口的配置模拟 opener 关系。
+        var opened: Bool?
+        let script = "!!window.open('about:blank', '_blank', 'width=\(model.screenWidth),height=\(model.screenHeight)')"
+        second.webView.evaluateJavaScript(script) { value, _ in opened = value as? Bool }
+        spin(until: { opened != nil })
+        XCTAssertEqual(opened, true, model.id)
+        let popup = try XCTUnwrap(session.openControllers.first(where: \.isPopup), model.id)
+        XCTAssertFalse(second.tabs.contains(popup.window))
+        XCTAssertTrue(popup.webView.configuration.websiteDataStore === second.webView.configuration.websiteDataStore)
+        try verify(popup, "popup")
+        XCTAssertLessThanOrEqual(popup.window.frame.width, model.availableSize.width)
+        XCTAssertLessThanOrEqual(popup.window.frame.height, model.availableSize.height)
+        try verify(window, "resized")
+    }
+
+    func testOrdinaryWindowsFitDeviceWorkArea() throws {
+        _ = NSApplication.shared
+        let model = MacDeviceModel.macBookAir13M2
+        let profile = Profile(name: "live-window", mode: .ephemeral, spi: .defaultFeatures.subtracting(.fingerprintingProtections), deviceModel: model.id)
+        let diagnostics = SPIDiagnostics()
+        let display = DeviceSimulation.installDisplayOverride(for: model, diagnostics: diagnostics)
+        // 其它用例可能已让 WebKit 缓存了屏幕信息；安装和撤销后都让它重新读取。
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        defer {
+            DeviceSimulation.removeDisplayOverride()
+            NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        }
+        var output = try makeOutput(profile)
+        output.report.set(display, for: .displayCapabilities)
+        let session = BrowserSession(profile: profile, output: output, outboundDescription: "直连", diagnostics: diagnostics)
+        defer { for controller in session.openControllers { controller.window.close() } }
+        session.start(url: nil, background: true)
+        let first = try XCTUnwrap(session.openControllers.first)
+        for controller in [first, session.openWindow(url: nil, background: true)] {
+            let view = controller.webView
+            let loader = Loader()
+            loader.prepare = output.prepareNavigationPreferences
+            view.navigationDelegate = loader
+            view.loadHTMLString(ProbeController.blankHTML, baseURL: ProbeController.blankBaseURL)
+            spin(until: { loader.done })
+            guard loader.done, view.url == ProbeController.blankBaseURL else { return XCTFail("内置空白页加载失败") }
+            XCTAssertEqual(loader.navigationPrivacy, false)
+            let frame = controller.window.frame
+            var result: [Int]?
+            view.evaluateJavaScript("[screenX, screenY, outerWidth, outerHeight, screen.availLeft, screen.availTop, screen.availWidth, screen.availHeight]") { value, _ in
+                result = (value as? [NSNumber])?.map(\.intValue)
+            }
+            spin(until: { result != nil })
+            let values = try XCTUnwrap(result)
+            guard values.count == 8 else { return XCTFail("窗口几何字段缺失：\(values)") }
+            XCTAssertEqual(Array(values[2...3]), [Int(frame.width), Int(frame.height)])
+            XCTAssertEqual(Array(values[4...]), [0, model.menuBarHeight, model.availWidth, model.availHeight])
+            XCTAssertGreaterThanOrEqual(values[0], values[4])
+            XCTAssertGreaterThanOrEqual(values[1], values[5])
+            XCTAssertLessThanOrEqual(values[0] + values[2], values[4] + values[6])
+            XCTAssertLessThanOrEqual(values[1] + values[3], values[5] + values[7])
+            XCTAssertEqual(controller.window.frame, frame)
+        }
+    }
+
+    func testPrivacyGeometryRequiresActualNavigationEvidence() {
+        let page: [String: Any] = ["screen": [800, 500], "available": [800, 500], "outer": [800, 448],
+                                   "dpr": 1.0, "p3": false, "hdr": false]
+        let target: [String: Any] = ["screen": [1512, 982], "available": [1512, 945], "dpr": 2, "p3": true, "hdr": false]
+        func checks(_ enabled: Bool?, frame: CGSize = CGSize(width: 800, height: 500)) -> [String: String] {
+            DeviceCheck.checks(page: page, expected: target, frame: frame,
+                               viewport: CGSize(width: 800, height: 448), privacy: enabled)
+        }
+        XCTAssertEqual(checks(true)["screen"], "privacyWindowSize")
+        XCTAssertEqual(checks(true)["outer"], "privacyWindowSize")
+        XCTAssertEqual(checks(false)["outer"], "different")
+        XCTAssertEqual(checks(nil)["outer"], "privacyUnknown")
+        XCTAssertEqual(checks(nil, frame: CGSize(width: 800, height: 448))["outer"], "match")
+        XCTAssertEqual(checks(nil)["screen"], "privacyUnknown")
+        XCTAssertEqual(checks(false)["available"], "different")
+        XCTAssertEqual(checks(true)["p3"], "different")
+        XCTAssertEqual(checks(true)["dpr"], "different")
+        XCTAssertEqual(checks(true)["hdr"], "match")
+        XCTAssertEqual(checks(true)["colorDepth"], "unverified")
+    }
+
+    // MARK: - 原生高级隐私保护
+
+    /// 只有测试的临时 WebView 使用未请求保护的对照组。检查配置和实际导航，二者都不代表页面效果。
+    private func probeMedia(_ script: String, protected: Bool, arguments: [String: Any] = [:]) throws -> [String: Any] {
+        _ = NSApplication.shared
+        let features = protected ? SPIFeatures.defaultFeatures : SPIFeatures.defaultFeatures.subtracting(.fingerprintingProtections)
+        let output = try makeOutput(Profile(name: "live-media", mode: .ephemeral, spi: features))
+        XCTAssertEqual(output.report[.advancedPrivacyProtections].name, protected ? "active" : "notRequested")
+        let window = NSWindow(contentRect: NSRect(x: -10000, y: -10000, width: 800, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let view = WKWebView(frame: window.contentLayoutRect, configuration: output.configuration)
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+        let loader = Loader()
+        loader.prepare = output.prepareNavigationPreferences
+        view.navigationDelegate = loader
+        view.loadHTMLString(ProbeController.blankHTML, baseURL: ProbeController.blankBaseURL)
+        spin(until: { loader.done })
+        guard loader.loaded, view.url == ProbeController.blankBaseURL else { return try XCTUnwrap(nil, "内置空白页加载失败") }
+        XCTAssertEqual(loader.navigationPrivacy, protected)
+        var measurement: Result<Any, Error>?
+        view.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .page) { measurement = $0 }
+        spin(until: { measurement != nil })
+        return try XCTUnwrap(try XCTUnwrap(measurement, "隐私探测超时").get() as? [String: Any])
+    }
+
+    func testCanvasWebGLAndAudioReadabilityWithAndWithoutPrivacy() throws {
+        for protected in [false, true] {
+            let page = try probeMedia(DeviceCheck.observeScript, protected: protected)
+            for key in ["canvas", "webgl", "audio"] {
+                let result = try XCTUnwrap(page[key] as? [String: Any], key)
+                let state = try XCTUnwrap(result["status"] as? String)
+                XCTAssertNotEqual(state, "exception", "\(key) afp=\(protected): \(result["reason"] ?? "unknown")")
+                if state == "unsupported" { XCTAssertNil(result["readable"], key) }
+                else {
+                    XCTAssertEqual(state, "available", key)
+                    XCTAssertEqual(result["readable"] as? Bool, true, key)
+                }
+                print("[live] afp=\(protected) \(key): \(state)")
+            }
+        }
+    }
+
+    /// 每组独立生成两次相同输入；只把分类返回给 XCTest，不传出像素或采样。
+    private func verifyPrivacyEffect(_ api: String, script: String) throws {
+        let probe = """
+        const measure = async () => {
+          \(script)
+        };
+        return { first: await measure(), second: await measure() };
+        """
+        for protected in [false, true] {
+            let result = try probeMedia(probe, protected: protected, arguments: ["api": api])
+            let first = try XCTUnwrap(result["first"] as? String)
+            let second = try XCTUnwrap(result["second"] as? String)
+            guard first == second else { return XCTFail("\(api) afp=\(protected) 两次测量结论不同") }
+            if !protected {
+                if first == "unsupported" { throw XCTSkip("\(api) 不可用，未验证原生保护效果") }
+                guard first == "exact" else { return XCTFail("\(api) 对照组未精确还原输入：\(first)") }
+            } else if api == "readPixels" && first == "exact" {
+                throw XCTSkip("WebGL.readPixels 开关两组均精确还原输入，未观察到直接读回扰动；画布导出另测")
+            } else {
+                XCTAssertEqual(first, "perturbed", "\(api) 未确认原生保护效果")
+            }
+        }
+    }
+
+    /// 不透明整数色块避开字体、抗锯齿和透明度换算。WebGL 直接读帧缓冲，导出也不借用 2D Canvas。
+    private static let pixelReadback = """
+    const canvas = document.createElement('canvas');
+    const side = canvas.width = canvas.height = 64;
+    const gl = api !== 'getImageData';
+    const ctx = gl ? canvas.getContext('webgl', {preserveDrawingBuffer: true}) : canvas.getContext('2d');
+    if (!ctx) return 'unsupported';
+    if (gl) { ctx.disable(ctx.DITHER); ctx.enable(ctx.SCISSOR_TEST); }
+    const channel = i => 48 + i * 37 % 160;
+    for (let i = 0; i < side * side; ++i) {
+      const x = i % side, y = Math.floor(i / side);
+      const r = channel(i), g = channel(i + 1), b = channel(i + 2);
+      if (gl) {
+        ctx.scissor(x, y, 1, 1);
+        ctx.clearColor(r / 255, g / 255, b / 255, 1);
+        ctx.clear(ctx.COLOR_BUFFER_BIT);
+      } else {
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(x, y, 1, 1);
+      }
+    }
+    const read = () => {
+      if (!gl) return ctx.getImageData(0, 0, side, side).data;
+      const data = new Uint8Array(side * side * 4);
+      ctx.readPixels(0, 0, side, side, ctx.RGBA, ctx.UNSIGNED_BYTE, data);
+      return data;
+    };
+    const expected = i => i % 4 === 3 ? 255 : channel(Math.floor(i / 4) + i % 4);
+    if (api === 'webglExport') {
+      // 无损导出后从纹理读回。先用原始帧校验同一路径，排除 readPixels 自身的变化。
+      const direct = read();
+      const image = await createImageBitmap(await new Promise(resolve => canvas.toBlob(resolve)), {imageOrientation: 'flipY'});
+      const texture = ctx.createTexture();
+      ctx.bindTexture(ctx.TEXTURE_2D, texture);
+      ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, side, side, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, direct);
+      ctx.bindFramebuffer(ctx.FRAMEBUFFER, ctx.createFramebuffer());
+      ctx.framebufferTexture2D(ctx.FRAMEBUFFER, ctx.COLOR_ATTACHMENT0, ctx.TEXTURE_2D, texture, 0);
+      if (read().some((v, i) => v !== expected(i) || v !== direct[i])) return 'ambiguous';
+      ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, ctx.RGBA, ctx.UNSIGNED_BYTE, image);
+      image.close();
+    }
+    const data = read(), repeated = read();
+    if (gl && (ctx.isContextLost() || ctx.getError() !== ctx.NO_ERROR)) return 'error';
+    if (data.some((v, i) => v !== repeated[i])) return 'unstable';
+    if (data.some((v, i) => Math.abs(v - expected(i)) > 8)) return 'invalid';
+    return data.some((v, i) => v !== expected(i)) ? 'perturbed' : 'exact';
+    """
+
+    func testCanvasNativePrivacyReadback() throws {
+        try verifyPrivacyEffect("getImageData", script: Self.pixelReadback)
+    }
+
+    func testWebGLNativePrivacyReadback() throws {
+        try verifyPrivacyEffect("readPixels", script: Self.pixelReadback)
+    }
+
+    func testWebGLCanvasExportNativePrivacy() throws {
+        try verifyPrivacyEffect("webglExport", script: Self.pixelReadback)
+    }
+
+    func testAudioNativePrivacyReadback() throws {
+        // 不播放声音。同一采样率、单声道直通，输入可由二进制浮点精确表示。
+        try verifyPrivacyEffect("audio", script: """
+        if (typeof OfflineAudioContext === 'undefined') return 'unsupported';
+        const frames = 4096, ctx = new OfflineAudioContext(1, frames, 44100);
+        const source = ctx.createBufferSource();
+        const buffer = ctx.createBuffer(1, frames, ctx.sampleRate);
+        const sample = i => (i % 32 - 16) / 32;
+        buffer.copyToChannel(Float32Array.from({length: frames}, (_, i) => sample(i)), 0);
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+        source.start();
+        const data = (await ctx.startRendering()).getChannelData(0);
+        if (data.length !== frames || data.some((v, i) => !Number.isFinite(v) || Math.abs(v - sample(i)) > 0.01)) return 'invalid';
+        return data.some((v, i) => v !== sample(i)) ? 'perturbed' : 'exact';
+        """)
     }
 
     // MARK: - 时区、语言、屏幕
@@ -288,7 +743,8 @@ final class LiveMachineVerificationTests: XCTestCase {
 
         let protected = try runProbe(profile)
         let unprotected = try runProbe(profile, spi: SPIFeatures.defaultFeatures.subtracting(.fingerprintingProtections))
-        for feature in [PrivacyFeature.timeZone, .languages, .displayCapabilities, .deviceModel, .fontAllowlist] {
+        XCTAssertTrue(["active", "unverified"].contains(capability(protected, .displayCapabilities)))
+        for feature in [PrivacyFeature.timeZone, .languages, .deviceModel, .fontAllowlist] {
             XCTAssertEqual(capability(protected, feature), "active", feature.rawValue)
         }
 

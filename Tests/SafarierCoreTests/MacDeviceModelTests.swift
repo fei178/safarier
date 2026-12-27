@@ -3,12 +3,21 @@ import XCTest
 
 final class MacDeviceModelTests: XCTestCase {
     func testPresetsMatchSpec() throws {
-        XCTAssertEqual(MacDeviceModel.presets.count, 34)
-        XCTAssertEqual(Set(MacDeviceModel.presets.map(\.id)).count, 34)
-        // 旧数据里存的 4 个 id 必须还能找到。
-        for id in ["macbook-pro-16-m3-max", "macbook-pro-14-m3-pro", "mac-studio-m2-ultra", "macbook-air-13-m2"] {
-            XCTAssertNotNil(MacDeviceModel.preset(id), id)
-        }
+        // 所有预设 ID 都可能已写入 Profile，不能只核对总数。
+        let ids: Set<String> = [
+            "macbook-pro-16-m5-max", "macbook-pro-16-m5-pro", "macbook-pro-16-m4-max", "macbook-pro-16-m4-pro",
+            "macbook-pro-16-m3-max", "macbook-pro-16-m2-max", "macbook-pro-16-m1-pro",
+            "macbook-pro-14-m5-max", "macbook-pro-14-m5-pro", "macbook-pro-14-m5",
+            "macbook-pro-14-m4-max", "macbook-pro-14-m4-pro", "macbook-pro-14-m4",
+            "macbook-pro-14-m3-pro", "macbook-pro-14-m2-pro", "macbook-pro-14-m1-pro",
+            "macbook-air-15-m4", "macbook-air-15-m3", "macbook-air-15-m2",
+            "macbook-air-13-m4", "macbook-air-13-m3", "macbook-air-13-m2", "macbook-air-13-m1",
+            "imac-24-m4", "imac-24-m3", "imac-24-m1",
+            "mac-studio-m4-max", "mac-studio-m3-ultra", "mac-studio-m2-ultra", "mac-studio-m2-max",
+            "mac-mini-m4-pro", "mac-mini-m4", "mac-mini-m2", "mac-pro-m2-ultra",
+        ]
+        XCTAssertEqual(MacDeviceModel.presets.count, ids.count)
+        XCTAssertEqual(Set(MacDeviceModel.presets.map(\.id)), ids)
 
         let mbp16 = try XCTUnwrap(MacDeviceModel.preset("macbook-pro-16-m3-max"))
         XCTAssertEqual(mbp16.name, "MacBook Pro 16\" (M3 Max)")
@@ -24,7 +33,7 @@ final class MacDeviceModelTests: XCTestCase {
     }
 
     /// MacBook Pro 是 XDR（P3 + HDR）；MacBook Air、iMac 是 P3 + SDR；Mac Studio 按接 Studio Display（5K Retina，P3，SDR）算。
-    func testDisplayTraitsMatchRealHardware() throws {
+    func testPresetDisplayTraits() throws {
         for model in MacDeviceModel.presets where model.id.hasPrefix("macbook-pro") {
             XCTAssertTrue(model.displayP3 && model.displayHDR, model.name)
             XCTAssertGreaterThan(model.maxEDRHeadroom, 1)
@@ -48,7 +57,7 @@ final class MacDeviceModelTests: XCTestCase {
         XCTAssertTrue(macPro.displayP3 && macPro.displayHDR)
     }
 
-    /// M4 / M5 世代：MacBook Pro 是 XDR，MacBook Air 是 P3 + SDR，Mac Studio 按 Studio Display（2560×1440 @2x，P3，SDR，初始窗口 1600×960）。
+    /// M4 / M5 世代：MacBook Pro 是 XDR，MacBook Air 是 P3 + SDR，Mac Studio 按 Studio Display（2560×1440 @2x，P3，SDR，推荐视口 1600×960）。
     func testLatestGenerationPresets() throws {
         let expected: [(id: String, name: String, chip: String, cpu: Int, gpu: Int, size: CGSize)] = [
             ("macbook-pro-16-m5-max", "MacBook Pro 16\" (M5 Max)", "Apple M5 Max", 16, 40, CGSize(width: 1728, height: 1117)),
@@ -85,10 +94,36 @@ final class MacDeviceModelTests: XCTestCase {
         XCTAssertEqual(MacDeviceModel.preset("imac-24-m4")?.viewportSize, CGSize(width: 1600, height: 900))
     }
 
-    /// 旧 JSON 里没有 category 字段也能解码。
-    // MARK: - 显示器几何（Issue #1）
+    // MARK: - 显示器几何
 
-    /// 笔记本：显示器就是内建屏，屏幕等于初始视口；刘海屏菜单栏 37（M1 款 Air 没有刘海，25）。
+    func testPresetGeometryAndDisplayConstraints() {
+        for model in MacDeviceModel.presets {
+            XCTAssertTrue(model.cpuCores > 0 && model.gpuCores > 0, model.id)
+            XCTAssertTrue(model.hasConsistentDisplay, model.id)
+            XCTAssertEqual(model.availableSize, CGSize(width: model.screenWidth, height: model.screenHeight - model.menuBarHeight), model.id)
+            XCTAssertEqual(model.scale, 2, model.id)
+            XCTAssertEqual(model.pixelWidth, model.viewportWidth * model.scale, model.id)
+            XCTAssertEqual(model.pixelHeight, model.viewportHeight * model.scale, model.id)
+        }
+    }
+
+    func testInconsistentDisplaySpecifications() {
+        func valid(height: Int = 900, menu: Int = 25, scale: Int = 2, p3: Bool = true, hdr: Bool = false,
+                   maxEDR: Double = 1, currentEDR: Double = 1) -> Bool {
+            MacDeviceModel(id: "test", name: "Test", chip: "Test", cpuCores: 1, gpuCores: 1,
+                           viewportWidth: 1440, viewportHeight: 900, scale: scale, displayP3: p3, displayHDR: hdr,
+                           maxEDRHeadroom: maxEDR, currentEDRHeadroom: currentEDR, screenHeight: height,
+                           menuBarHeight: menu).hasConsistentDisplay
+        }
+        XCTAssertTrue(valid())
+        XCTAssertFalse(valid(height: 899))
+        XCTAssertFalse(valid(menu: 900))
+        XCTAssertFalse(valid(scale: 0))
+        XCTAssertFalse(valid(p3: false, hdr: true, maxEDR: 2))
+        XCTAssertFalse(valid(hdr: true, maxEDR: 2, currentEDR: 3))
+        XCTAssertFalse(valid(maxEDR: 2))
+    }
+
     func testLaptopScreenGeometry() {
         let laptops = MacDeviceModel.presets.filter { $0.id.hasPrefix("macbook") }
         XCTAssertEqual(laptops.count, 23)
@@ -104,15 +139,15 @@ final class MacDeviceModelTests: XCTestCase {
         XCTAssertEqual([air.screenWidth, air.screenHeight, air.availHeight], [1470, 956, 919])
     }
 
-    /// 台式机和 iMac：屏幕是搭配的显示器的「看起来像」分辨率，初始窗口比屏幕小，菜单栏 25。
+    /// 台式机和 iMac：屏幕是搭配的显示器的「看起来像」分辨率，推荐视口比屏幕小，菜单栏 25。
     func testDesktopScreenGeometry() throws {
-        let expected: [(prefix: String, screen: [Int], viewport: [Int])] = [
-            ("mac-mini-m4", [1920, 1080], [1440, 820]),
-            ("mac-mini-m4-pro", [1920, 1080], [1440, 820]),
-            ("mac-mini-m2", [1920, 1080], [1440, 810]),
-            ("mac-studio-", [2560, 1440], [1600, 960]),
-            ("mac-pro-m2-ultra", [3008, 1692], [1680, 1000]),
-            ("imac-24-", [2240, 1260], [1600, 900]),
+        let expected: [(prefix: String, display: String?, screen: [Int], viewport: [Int], p3: Bool, hdr: Bool)] = [
+            ("mac-mini-m4", "4K Retina", [1920, 1080], [1440, 820], true, false),
+            ("mac-mini-m4-pro", "4K Retina", [1920, 1080], [1440, 820], true, false),
+            ("mac-mini-m2", "4K SDR", [1920, 1080], [1440, 810], false, false),
+            ("mac-studio-", "Studio Display 5K", [2560, 1440], [1600, 960], true, false),
+            ("mac-pro-m2-ultra", "Pro Display XDR 6K", [3008, 1692], [1680, 1000], true, true),
+            ("imac-24-", nil, [2240, 1260], [1600, 900], true, false),
         ]
         var covered = Set<String>()
         for item in expected {
@@ -120,11 +155,13 @@ final class MacDeviceModelTests: XCTestCase {
             XCTAssertFalse(models.isEmpty, item.prefix)
             for model in models {
                 covered.insert(model.id)
+                XCTAssertEqual(model.externalDisplay, item.display, model.id)
+                XCTAssertEqual([model.displayP3, model.displayHDR], [item.p3, item.hdr], model.id)
                 XCTAssertEqual([model.screenWidth, model.screenHeight], item.screen, model.id)
                 XCTAssertEqual([model.viewportWidth, model.viewportHeight], item.viewport, model.id)
                 XCTAssertEqual(model.menuBarHeight, 25, model.id)
                 XCTAssertEqual(model.availHeight, model.screenHeight - 25, model.id)
-                // 关闭高级隐私保护时 outer（视口 + 52pt 工具栏）不能比可用区域还大，否则真机上不可能出现。
+                // 预设留有容纳 52pt 工具栏的空间，不代表网页实测的 outer 尺寸。
                 XCTAssertLessThanOrEqual(model.viewportWidth, model.availWidth, model.id)
                 XCTAssertLessThanOrEqual(model.viewportHeight + 52, model.availHeight, model.id)
             }
@@ -139,11 +176,13 @@ final class MacDeviceModelTests: XCTestCase {
         let json = #"{"id":"x","name":"X","chip":"Apple M1","cpuCores":8,"gpuCores":8,"viewportWidth":1440,"viewportHeight":900,"scale":2}"#
         let model = try JSONDecoder().decode(MacDeviceModel.self, from: Data(json.utf8))
         XCTAssertEqual([model.screenWidth, model.screenHeight, model.menuBarHeight], [1440, 900, 25])
-        XCTAssertEqual(model.availHeight, 875)
+        XCTAssertEqual(model.availableSize, CGSize(width: 1440, height: 875))
+        XCTAssertNil(model.externalDisplay)
 
         let studio = try XCTUnwrap(MacDeviceModel.preset("mac-studio-m3-ultra"))
         let decoded = try JSONDecoder().decode(MacDeviceModel.self, from: JSONEncoder().encode(studio))
         XCTAssertEqual(decoded, studio)
+        XCTAssertEqual(decoded.externalDisplay, "Studio Display 5K")
         XCTAssertEqual([decoded.screenWidth, decoded.screenHeight, decoded.menuBarHeight], [2560, 1440, 25])
         XCTAssertEqual(MacDeviceModel(id: "y", name: "Y", chip: "c", cpuCores: 1, gpuCores: 1, viewportWidth: 10, viewportHeight: 10, scale: 1,
                                       menuBarHeight: 40).availHeight, 0, "不会是负数")
@@ -172,6 +211,23 @@ final class MacDeviceModelTests: XCTestCase {
         XCTAssertEqual(fitted.height, 960, accuracy: 1)
         XCTAssertLessThanOrEqual(fitted.width, 1920)
         XCTAssertEqual(fitted.width / fitted.height, 1728.0 / 1117.0, accuracy: 0.002)
+    }
+
+    func testViewportPreservesLimitingAxisAndRoundsOnlyAfterScaling() {
+        let model = MacDeviceModel.macBookPro16M3Max
+        XCTAssertEqual(model.viewport(fitting: CGSize(width: 1366, height: 691)), CGSize(width: 1068, height: 691))
+        XCTAssertEqual(model.viewport(fitting: CGSize(width: 868, height: 691)), CGSize(width: 868, height: 561))
+        XCTAssertEqual(model.viewport(fitting: CGSize(width: 1366, height: 691.5)), CGSize(width: 1069, height: 691))
+        let exact = CGSize(width: 820, height: 492)
+        XCTAssertEqual(MacDeviceModel.macStudioM2Ultra.viewport(fitting: exact), exact)
+    }
+
+    func testViewportUsesWidthLimitAndKeepsRecommendationWithoutSpace() {
+        let model = MacDeviceModel.macBookPro16M3Max
+        let halfWidth = CGSize(width: 864, height: model.availableSize.height)
+        XCTAssertEqual(model.viewport(fitting: halfWidth), CGSize(width: 864, height: 558))
+        XCTAssertEqual(model.viewport(fitting: .zero), model.viewportSize)
+        XCTAssertEqual(model.viewport(fitting: CGSize(width: 868, height: -1)), model.viewportSize)
     }
 
     func testProfileStoresDeviceAndNodeBindingAndOldJSONStillDecodes() throws {
